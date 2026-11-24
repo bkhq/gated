@@ -5,6 +5,7 @@ mod session;
 mod session_handle;
 use std::borrow::Cow;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -19,10 +20,12 @@ pub use session::ServerSession;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc::unbounded_channel;
+use tokio::sync::{Notify, watch};
 use tracing::*;
 
 use crate::keys::load_keys;
-use crate::server::session_handle::SSHSessionHandle;
+use crate::server::channel_writer::ChannelWriterShutdown;
+use crate::server::session_handle::{AbortableStream, SSHSessionHandle, SessionAbortHandles};
 
 #[derive(Clone)]
 struct RusshConfigInit {
@@ -79,7 +82,7 @@ async fn _handle_connection(
 
     let remote_address = stream.peer_addr().context("getting peer address")?;
 
-    let (session_handle, session_handle_rx) = SSHSessionHandle::new();
+    let (session_handle, session_handle_rx, abort_slot) = SSHSessionHandle::new();
 
     let server_handle = State::register_session(
         &services.state,
@@ -95,9 +98,17 @@ async fn _handle_connection(
     let id = server_handle.lock().await.id();
 
     let (event_tx, event_rx) = unbounded_channel();
+    let client_disconnected = Arc::new(AtomicBool::new(false));
+    let disconnect_notify = Arc::new(Notify::new());
 
-    let handler = ServerHandler { event_tx };
+    let handler = ServerHandler {
+        event_tx,
+        disconnected: client_disconnected.clone(),
+        disconnect_notify: disconnect_notify.clone(),
+    };
     let wrapped_stream = server_handle.lock().await.wrap_stream(stream).await?;
+    let (wrapped_stream, stream_abort) = AbortableStream::new(wrapped_stream);
+    let (protocol_done_tx, protocol_done_rx) = watch::channel(false);
 
     let session = match ServerSession::start(
         remote_address,
@@ -105,6 +116,12 @@ async fn _handle_connection(
         server_handle,
         session_handle_rx,
         event_rx,
+        client_disconnected,
+        disconnect_notify,
+        ChannelWriterShutdown {
+            stream_abort: stream_abort.clone(),
+            protocol_done_rx,
+        },
     )
     .await
     {
@@ -146,25 +163,48 @@ async fn _handle_connection(
 
     let russh_config = Arc::new(russh_config);
 
-    tokio::task::Builder::new()
+    let session_task = tokio::task::Builder::new()
         .name(&format!("SSH {id} session"))
-        .spawn(session)?;
+        .spawn(session)?
+        .abort_handle();
 
-    tokio::task::Builder::new()
+    let protocol_task = tokio::task::Builder::new()
         .name(&format!("SSH {id} protocol"))
-        .spawn(_run_stream(russh_config, wrapped_stream, handler))?;
+        .spawn(_run_stream(
+            russh_config,
+            wrapped_stream,
+            handler,
+            protocol_done_tx,
+        ))?
+        .abort_handle();
+
+    abort_slot.install(SessionAbortHandles {
+        session_task,
+        protocol_task,
+        stream_abort,
+    });
 
     Ok(())
+}
+
+struct ProtocolDoneGuard(watch::Sender<bool>);
+
+impl Drop for ProtocolDoneGuard {
+    fn drop(&mut self) {
+        let _ = self.0.send(true);
+    }
 }
 
 async fn _run_stream<R>(
     config: Arc<russh::server::Config>,
     socket: R,
     handler: ServerHandler,
+    protocol_done_tx: watch::Sender<bool>,
 ) -> Result<()>
 where
     R: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    let _done_guard = ProtocolDoneGuard(protocol_done_tx);
     let ret = async move {
         let session = russh::server::run_stream(config, socket, handler).await?;
         session.await?;

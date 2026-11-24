@@ -141,7 +141,7 @@ async fn api_terminate_session(
     let Some(s) = state.sessions.get(&id).cloned() else {
         return Ok(TerminateSessionResponse::NotFound);
     };
-    s.lock().await.handle.close();
+    s.lock().await.handle.terminate();
     state.remove_session(*id).await;
     Ok(TerminateSessionResponse::Ok)
 }

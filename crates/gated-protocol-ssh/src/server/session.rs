@@ -7,9 +7,10 @@ use std::str::FromStr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::Poll;
+use std::time::Duration;
 
 use ansi_term::Colour;
-use anyhow::{Context, Result};
+use anyhow::Result;
 use bimap::BiMap;
 use bytes::Bytes;
 use futures::{Future, FutureExt};
@@ -36,23 +37,34 @@ use gated_db_entities::CommandAclRule;
 use russh::keys::{PublicKey, PublicKeyBase64};
 use russh::{MethodKind, MethodSet, Sig};
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
-use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
-use tokio::sync::{Mutex, broadcast, oneshot};
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use tokio::sync::{Mutex, Notify, broadcast, oneshot};
+use tokio::task::{AbortHandle, JoinSet};
 use tracing::*;
 use uuid::Uuid;
 
-use super::channel_writer::ChannelWriter;
+use super::channel_writer::{ChannelWriter, ChannelWriterShutdown};
 use super::russh_handler::ServerHandlerEvent;
 use super::service_output::ServiceOutput;
 use super::session_handle::SessionHandleCommand;
-use crate::compat::ContextExt;
 use crate::server::get_allowed_auth_methods;
 use crate::server::service_output::ERASE_PROGRESS_SPINNER;
 use crate::{
-    ChannelOperation, ConnectionError, DirectTCPIPParams, PtyRequest, RCCommand, RCCommandReply,
-    RCEvent, RCState, RemoteClient, ServerChannelId, SftpAuditor, SftpFileOperation,
-    SshClientError, SshRecordingMetadata, X11Request,
+    ChannelOperation, ConnectionError, DirectTCPIPParams, ForwardedStreamlocalParams,
+    ForwardedTcpIpParams, PtyRequest, RCCommand, RCCommandReply, RCEvent, RCState, RemoteClient,
+    ServerChannelId, SftpAuditor, SftpFileOperation, SshClientError, SshRecordingMetadata,
+    X11Request,
 };
+
+const FORWARDED_CHANNEL_OPEN_TIMEOUT: Duration = Duration::from_secs(30);
+
+#[derive(Debug)]
+enum ForwardedChannelKind {
+    Tcp(ForwardedTcpIpParams),
+    Streamlocal(ForwardedStreamlocalParams),
+    Agent,
+    X11(String, u32),
+}
 
 #[derive(Clone)]
 #[allow(clippy::large_enum_variant)]
@@ -71,6 +83,11 @@ enum Event {
     ConsoleInput(Bytes),
     ServiceOutput(Bytes),
     Client(RCEvent),
+    ForwardedChannelOpened {
+        id: Uuid,
+        kind: ForwardedChannelKind,
+        result: Result<ServerChannelId, String>,
+    },
 }
 
 enum KeyboardInteractiveState {
@@ -182,6 +199,12 @@ pub struct ServerSession {
     hub: EventHub<Event>,
     event_sender: EventSender<Event>,
     main_event_subscription: EventSubscription<Event>,
+    session_handle_rx: UnboundedReceiver<SessionHandleCommand>,
+    handler_event_rx: UnboundedReceiver<ServerHandlerEvent>,
+    forwarded_open_tx: UnboundedSender<Event>,
+    forwarded_open_rx: UnboundedReceiver<Event>,
+    client_disconnected: Arc<AtomicBool>,
+    disconnect_notify: Arc<Notify>,
     service_output: ServiceOutput,
     channel_writer: ChannelWriter,
     auth_state: Option<Arc<Mutex<AuthState>>>,
@@ -205,6 +228,24 @@ pub struct ServerSession {
     /// Authentication attempts of a connection that has not authenticated yet,
     /// audited once when it closes instead of recording a session.
     auth_attempts: Option<AuthAttempts>,
+    /// Upstream-initiated forwarded channels waiting for client
+    /// `SSH_MSG_CHANNEL_OPEN_CONFIRMATION`; per-channel upstream events that
+    /// arrive before confirmation are buffered here and replayed in order.
+    pending_forwarded_channels: HashMap<Uuid, Vec<RCEvent>>,
+    /// Client-side channel events (`Data`/`ExtendedData`/`ChannelEof`/`ChannelClose`)
+    /// arriving on an unmapped `ServerChannelId` while one or more forwarded
+    /// channel opens are still in flight; replayed once `channel_map` is populated.
+    pending_client_channel_events: HashMap<ServerChannelId, Vec<ServerHandlerEvent>>,
+    /// Detached tasks performing `Handle::channel_open_*` off the main session
+    /// loop so it can keep servicing client handler callbacks without deadlock.
+    pending_open_tasks: JoinSet<()>,
+    /// Event bridge tasks spawned by [`Self::start`]; aborted when the session
+    /// drops.
+    bridge_tasks: Vec<AbortHandle>,
+    /// Set once a terminal event (`Disconnect`, `RCEvent::Done`, or admin
+    /// `Close`) has been observed, even if consumed inside a nested
+    /// `send_command_and_wait` call, so `SessionEnd` can never be swallowed.
+    closing: bool,
 }
 
 struct AuthAttempts {
@@ -238,12 +279,16 @@ impl std::fmt::Debug for ServerSession {
 }
 
 impl ServerSession {
-    pub async fn start(
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn start(
         remote_address: SocketAddr,
         services: &Services,
         server_handle: Arc<Mutex<GatedServerHandle>>,
-        mut session_handle_rx: UnboundedReceiver<SessionHandleCommand>,
-        mut handler_event_rx: UnboundedReceiver<ServerHandlerEvent>,
+        session_handle_rx: UnboundedReceiver<SessionHandleCommand>,
+        handler_event_rx: UnboundedReceiver<ServerHandlerEvent>,
+        client_disconnected: Arc<AtomicBool>,
+        disconnect_notify: Arc<Notify>,
+        writer_shutdown: ChannelWriterShutdown,
     ) -> Result<impl Future<Output = Result<()>> + use<>> {
         let id = server_handle.lock().await.id();
 
@@ -256,6 +301,7 @@ impl ServerSession {
         let main_event_subscription = hub
             .subscribe(|e| !matches!(e, Event::ConsoleInput(_)))
             .await;
+        let (forwarded_open_tx, forwarded_open_rx) = unbounded_channel();
 
         let mut this = Self {
             id,
@@ -279,8 +325,14 @@ impl ServerSession {
             hub,
             event_sender: event_sender.clone(),
             main_event_subscription,
+            session_handle_rx,
+            handler_event_rx,
+            forwarded_open_tx,
+            forwarded_open_rx,
+            client_disconnected,
+            disconnect_notify,
             service_output: ServiceOutput::new(),
-            channel_writer: ChannelWriter::new(),
+            channel_writer: ChannelWriter::new(Some(writer_shutdown)),
             auth_state: None,
             keyboard_interactive_state: KeyboardInteractiveState::None,
             cached_successful_ticket_auth: None,
@@ -290,66 +342,57 @@ impl ServerSession {
             sftp_auditors: HashMap::new(),
             acl_role_ids: Vec::new(),
             auth_attempts: None,
+            pending_forwarded_channels: HashMap::new(),
+            pending_client_channel_events: HashMap::new(),
+            pending_open_tasks: JoinSet::new(),
+            bridge_tasks: Vec::new(),
+            closing: false,
         };
 
         let mut so_rx = this.service_output.subscribe();
         let so_sender = event_sender.clone();
-        tokio::spawn(async move {
-            loop {
-                match so_rx.recv().await {
-                    Ok(data) => {
-                        if so_sender
-                            .send_once(Event::ServiceOutput(data))
-                            .await
-                            .is_err()
-                        {
-                            break;
+        this.bridge_tasks.push(
+            tokio::spawn(async move {
+                loop {
+                    match so_rx.recv().await {
+                        Ok(data) => {
+                            if so_sender
+                                .send_once(Event::ServiceOutput(data))
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
                         }
-                    }
-                    Err(broadcast::error::RecvError::Closed) => break,
-                    Err(_) => (),
-                }
-            }
-        });
-
-        let name = format!("SSH {id} session control");
-        tokio::task::Builder::new().name(&name).spawn({
-            let sender = event_sender.clone();
-            async move {
-                while let Some(command) = session_handle_rx.recv().await {
-                    if sender.send_once(Event::Command(command)).await.is_err() {
-                        break;
+                        Err(broadcast::error::RecvError::Closed) => break,
+                        Err(_) => (),
                     }
                 }
-            }
-        })?;
+            })
+            .abort_handle(),
+        );
 
         let name = format!("SSH {id} client events");
-        tokio::task::Builder::new().name(&name).spawn({
-            let sender = event_sender.clone();
-            async move {
-                while let Some(e) = rc_handles.event_rx.recv().await {
-                    if sender.send_once(Event::Client(e)).await.is_err() {
-                        break;
+        this.bridge_tasks.push(
+            tokio::task::Builder::new()
+                .name(&name)
+                .spawn({
+                    let sender = event_sender.clone();
+                    async move {
+                        while let Some(e) = rc_handles.event_rx.recv().await {
+                            if sender.send_once(Event::Client(e)).await.is_err() {
+                                break;
+                            }
+                        }
                     }
-                }
-            }
-        })?;
-
-        let name = format!("SSH {id} server handler events");
-        tokio::task::Builder::new().name(&name).spawn({
-            let sender: EventSender<Event> = event_sender.clone();
-            async move {
-                while let Some(e) = handler_event_rx.recv().await {
-                    if sender.send_once(Event::ServerHandler(e)).await.is_err() {
-                        break;
-                    }
-                }
-            }
-        })?;
+                })?
+                .abort_handle(),
+        );
 
         Ok(async move {
-            while let Some(event) = this.get_next_event().await {
+            while !this.closing
+                && let Some(event) = this.get_next_event().await
+            {
                 this.handle_event(event).await?;
             }
             debug!("No more events");
@@ -358,7 +401,15 @@ impl ServerSession {
     }
 
     async fn get_next_event(&mut self) -> Option<Event> {
-        self.main_event_subscription.recv().await
+        next_session_event(
+            &mut self.session_handle_rx,
+            &mut self.forwarded_open_rx,
+            &mut self.handler_event_rx,
+            &mut self.main_event_subscription,
+            &self.client_disconnected,
+            &self.disconnect_notify,
+        )
+        .await
     }
 
     async fn get_auth_state(&mut self, username: &str) -> Result<Arc<Mutex<AuthState>>> {
@@ -514,30 +565,60 @@ impl ServerSession {
     ) -> Pin<Box<dyn Future<Output = Result<(), GatedError>> + Send + 'a>> {
         async move {
             match event {
-                Event::Client(RCEvent::Done) => Err(GatedError::SessionEnd)?,
+                Event::Client(RCEvent::Done) => {
+                    self.closing = true;
+                    return Err(GatedError::SessionEnd);
+                }
                 Event::ServerHandler(ServerHandlerEvent::Disconnect) => {
-                    Err(GatedError::SessionEnd)?
+                    self.channel_writer.abort_now();
+                    let remaining_sftp: Vec<Uuid> = self.sftp_auditors.keys().copied().collect();
+                    for ch in remaining_sftp {
+                        self.finish_sftp_audit(&ch).await;
+                    }
+                    self.closing = true;
+                    return Err(GatedError::SessionEnd);
                 }
                 Event::Client(e) => {
                     debug!(event=?e, "Event");
                     let span = self.make_logging_span();
                     if let Err(err) = self.handle_remote_event(e).instrument(span).await {
+                        if self.closing {
+                            return Err(GatedError::SessionEnd);
+                        }
                         error!("Client event handler error: {:?}", err);
-                        // break;
                     }
                 }
                 Event::ServerHandler(e) => {
                     let span = self.make_logging_span();
                     if let Err(err) = self.handle_server_handler_event(e).instrument(span).await {
+                        if self.closing {
+                            return Err(GatedError::SessionEnd);
+                        }
                         error!("Server event handler error: {:?}", err);
-                        // break;
                     }
                 }
                 Event::Command(command) => {
                     debug!(?command, "Session control");
+                    let should_end = matches!(command, SessionHandleCommand::Close);
                     if let Err(err) = self.handle_session_control(command).await {
                         error!("Command handler error: {:?}", err);
-                        // break;
+                    }
+                    if should_end {
+                        self.closing = true;
+                        return Err(GatedError::SessionEnd);
+                    }
+                }
+                Event::ForwardedChannelOpened { id, kind, result } => {
+                    let span = self.make_logging_span();
+                    if let Err(err) = self
+                        .handle_forwarded_channel_opened(id, kind, result)
+                        .instrument(span)
+                        .await
+                    {
+                        if self.closing {
+                            return Err(GatedError::SessionEnd);
+                        }
+                        error!("Forwarded channel open handler error: {:?}", err);
                     }
                 }
                 Event::ServiceOutput(data) => {
@@ -545,12 +626,33 @@ impl ServerSession {
                 }
                 Event::ConsoleInput(_) => (),
             }
+            if self.closing {
+                return Err(GatedError::SessionEnd);
+            }
             Ok(())
         }
         .boxed()
     }
 
     async fn handle_server_handler_event(&mut self, event: ServerHandlerEvent) -> Result<()> {
+        let maybe_early_ch = match &event {
+            ServerHandlerEvent::Data(ch, _)
+            | ServerHandlerEvent::ExtendedData(ch, _, _)
+            | ServerHandlerEvent::ChannelClose(ch)
+            | ServerHandlerEvent::ChannelEof(ch) => Some(*ch),
+            _ => None,
+        };
+        if let Some(ch) = maybe_early_ch
+            && self.channel_map.get_by_left(&ch).is_none()
+            && !self.pending_forwarded_channels.is_empty()
+        {
+            self.pending_client_channel_events
+                .entry(ch)
+                .or_default()
+                .push(event);
+            return Ok(());
+        }
+
         match event {
             ServerHandlerEvent::Authenticated(handle) => {
                 self.session_handle = Some(handle.0);
@@ -620,12 +722,6 @@ impl ServerSession {
                     ChannelOperation::RequestPty(request),
                 ))
                 .await?;
-                let _ = self
-                    .session_handle
-                    .as_mut()
-                    .context("Invalid session state")?
-                    .channel_success(server_channel_id.0)
-                    .await;
                 self.pty_channels.push(channel_id);
                 let _ = reply.send(());
             }
@@ -651,13 +747,6 @@ impl ServerSession {
                 info!(%channel_id, "Opening shell");
                 self.shell_channels.push(channel_id);
 
-                let _ = self
-                    .session_handle
-                    .as_mut()
-                    .context("Invalid session state")?
-                    .channel_success(server_channel_id.0)
-                    .await;
-
                 let _ = reply.send(true);
             }
 
@@ -677,24 +766,20 @@ impl ServerSession {
                 let _ = reply.send(self._auth_keyboard_interactive(username, response).await);
             }
 
-            ServerHandlerEvent::Data(channel, data, reply) => {
+            ServerHandlerEvent::Data(channel, data) => {
                 self._data(channel, data).await?;
-                let _ = reply.send(());
             }
 
-            ServerHandlerEvent::ExtendedData(channel, data, code, reply) => {
+            ServerHandlerEvent::ExtendedData(channel, data, code) => {
                 self._extended_data(channel, code, data).await?;
-                let _ = reply.send(());
             }
 
-            ServerHandlerEvent::ChannelClose(channel, reply) => {
+            ServerHandlerEvent::ChannelClose(channel) => {
                 self._channel_close(channel).await?;
-                let _ = reply.send(());
             }
 
-            ServerHandlerEvent::ChannelEof(channel, reply) => {
+            ServerHandlerEvent::ChannelEof(channel) => {
                 self._channel_eof(channel).await?;
-                let _ = reply.send(());
             }
 
             ServerHandlerEvent::WindowChangeRequest(channel, request, reply) => {
@@ -774,6 +859,24 @@ impl ServerSession {
     }
 
     pub async fn handle_remote_event(&mut self, event: RCEvent) -> Result<()> {
+        let pending_channel_id = match &event {
+            RCEvent::Output(ch, _)
+            | RCEvent::Success(ch)
+            | RCEvent::ChannelFailure(ch)
+            | RCEvent::Close(ch)
+            | RCEvent::Eof(ch)
+            | RCEvent::ExitStatus(ch, _)
+            | RCEvent::ExitSignal { channel: ch, .. }
+            | RCEvent::ExtendedData { channel: ch, .. } => Some(*ch),
+            _ => None,
+        };
+        if let Some(ch) = pending_channel_id
+            && let Some(buf) = self.pending_forwarded_channels.get_mut(&ch)
+        {
+            buf.push(event);
+            return Ok(());
+        }
+
         match event {
             RCEvent::State(state) => {
                 self.rc_state = state;
@@ -886,65 +989,38 @@ impl ServerSession {
             }
             RCEvent::Success(channel) => {
                 let server_channel_id = self.map_channel_reverse(&channel)?;
-                self.maybe_with_session(|handle| async move {
-                    handle
-                        .channel_success(server_channel_id.0)
-                        .await
-                        .context("failed to send data")
-                })
-                .await?;
+                if let Some(session) = self.session_handle.clone() {
+                    self.channel_writer
+                        .channel_success(session, server_channel_id.0);
+                }
             }
             RCEvent::ChannelFailure(channel) => {
                 let server_channel_id = self.map_channel_reverse(&channel)?;
-                self.maybe_with_session(|handle| async move {
-                    handle
-                        .channel_failure(server_channel_id.0)
-                        .await
-                        .context("failed to send data")
-                })
-                .await?;
+                if let Some(session) = self.session_handle.clone() {
+                    self.channel_writer
+                        .channel_failure(session, server_channel_id.0);
+                }
             }
             RCEvent::Close(channel) => {
-                // Flush any pending writes before closing the channel
-                let _ = self.channel_writer.flush().await;
-
                 let server_channel_id = self.map_channel_reverse(&channel)?;
-                let _ = self
-                    .maybe_with_session(|handle| async move {
-                        handle
-                            .close(server_channel_id.0)
-                            .await
-                            .context("failed to close ch")
-                    })
-                    .await;
+                if let Some(session) = self.session_handle.clone() {
+                    self.channel_writer.close(session, server_channel_id.0);
+                }
                 self.finish_sftp_audit(&channel).await;
                 self.remove_channel(&channel);
             }
             RCEvent::Eof(channel) => {
-                // Flush any pending writes before sending EOF
-                let _ = self.channel_writer.flush().await;
-
                 let server_channel_id = self.map_channel_reverse(&channel)?;
-                self.maybe_with_session(|handle| async move {
-                    handle
-                        .eof(server_channel_id.0)
-                        .await
-                        .context("failed to send eof")
-                })
-                .await?;
+                if let Some(session) = self.session_handle.clone() {
+                    self.channel_writer.eof(session, server_channel_id.0);
+                }
             }
             RCEvent::ExitStatus(channel, code) => {
-                // Flush any pending writes before sending exit status
-                let _ = self.channel_writer.flush().await;
-
                 let server_channel_id = self.map_channel_reverse(&channel)?;
-                self.maybe_with_session(|handle| async move {
-                    handle
-                        .exit_status_request(server_channel_id.0, code)
-                        .await
-                        .context("failed to send exit status")
-                })
-                .await?;
+                if let Some(session) = self.session_handle.clone() {
+                    self.channel_writer
+                        .exit_status(session, server_channel_id.0, code);
+                }
             }
             RCEvent::ExitSignal {
                 channel,
@@ -954,20 +1030,16 @@ impl ServerSession {
                 lang_tag,
             } => {
                 let server_channel_id = self.map_channel_reverse(&channel)?;
-                self.maybe_with_session(|handle| async move {
-                    handle
-                        .exit_signal_request(
-                            server_channel_id.0,
-                            signal_name,
-                            core_dumped,
-                            error_message,
-                            lang_tag,
-                        )
-                        .await
-                        .context("failed to send exit status")?;
-                    Ok(())
-                })
-                .await?;
+                if let Some(session) = self.session_handle.clone() {
+                    self.channel_writer.exit_signal(
+                        session,
+                        server_channel_id.0,
+                        signal_name,
+                        core_dumped,
+                        error_message,
+                        lang_tag,
+                    );
+                }
             }
             RCEvent::Done => {}
             RCEvent::ExtendedData { channel, data, ext } => {
@@ -1001,102 +1073,202 @@ impl ServerSession {
                 self.handle_unknown_host_key(key, reply).await?;
             }
             RCEvent::ForwardedTcpIp(id, params) => {
-                if let Some(session) = &mut self.session_handle {
-                    let server_channel = session
-                        .channel_open_forwarded_tcpip(
-                            params.connected_address,
-                            params.connected_port,
-                            params.originator_address.clone(),
-                            params.originator_port,
-                        )
-                        .await?;
-
-                    self.channel_map
-                        .insert(ServerChannelId(server_channel.id()), id);
-                    self.all_channels.push(id);
-
-                    let recorder = self
-                        .traffic_recorder_for(
-                            TrafficRecorderKey::Tcp(
-                                params.originator_address.clone(),
-                                params.originator_port,
-                            ),
-                            SshRecordingMetadata::ForwardedTcpIp {
-                                host: params.originator_address,
-                                port: params.originator_port as u16,
-                            },
-                        )
-                        .await;
-                    if let Some(recorder) = recorder {
-                        #[allow(
-                            clippy::unwrap_used,
-                            reason = "static Ipv4Addr literal is known-valid"
-                        )]
-                        let mut recorder = recorder.connection(TrafficConnectionParams::Tcp {
-                            dst_addr: Ipv4Addr::from_str("2.2.2.2").unwrap(),
-                            dst_port: params.connected_port as u16,
-                            src_addr: Ipv4Addr::from_str("1.1.1.1").unwrap(),
-                            src_port: params.originator_port as u16,
-                        });
-                        if let Err(error) = recorder.write_connection_setup().await {
-                            error!(channel=%id, ?error, "Failed to record connection setup");
-                        }
-                        self.traffic_connection_recorders.insert(id, recorder);
-                    }
-                }
+                self.spawn_forwarded_channel_open(id, ForwardedChannelKind::Tcp(params));
             }
             RCEvent::ForwardedStreamlocal(id, params) => {
-                if let Some(session) = &mut self.session_handle {
-                    let server_channel = session
-                        .channel_open_forwarded_streamlocal(params.socket_path.clone())
-                        .await?;
-
-                    self.channel_map
-                        .insert(ServerChannelId(server_channel.id()), id);
-                    self.all_channels.push(id);
-
-                    let recorder = self
-                        .traffic_recorder_for(
-                            TrafficRecorderKey::Socket(params.socket_path.clone()),
-                            SshRecordingMetadata::ForwardedSocket {
-                                path: params.socket_path.clone(),
-                            },
-                        )
-                        .await;
-                    if let Some(recorder) = recorder {
-                        #[allow(
-                            clippy::unwrap_used,
-                            reason = "static Ipv4Addr literal is known-valid"
-                        )]
-                        let mut recorder = recorder.connection(TrafficConnectionParams::Socket {
-                            socket_path: params.socket_path,
-                        });
-                        if let Err(error) = recorder.write_connection_setup().await {
-                            error!(channel=%id, ?error, "Failed to record connection setup");
-                        }
-                        self.traffic_connection_recorders.insert(id, recorder);
-                    }
-                }
+                self.spawn_forwarded_channel_open(id, ForwardedChannelKind::Streamlocal(params));
             }
             RCEvent::ForwardedAgent(id) => {
-                if let Some(session) = &mut self.session_handle {
-                    let server_channel = session.channel_open_agent().await?;
-
-                    self.channel_map
-                        .insert(ServerChannelId(server_channel.id()), id);
-                    self.all_channels.push(id);
-                }
+                self.spawn_forwarded_channel_open(id, ForwardedChannelKind::Agent);
             }
             RCEvent::X11(id, originator_address, originator_port) => {
-                if let Some(session) = &mut self.session_handle {
-                    let server_channel = session
-                        .channel_open_x11(originator_address, originator_port)
-                        .await?;
+                self.spawn_forwarded_channel_open(
+                    id,
+                    ForwardedChannelKind::X11(originator_address, originator_port),
+                );
+            }
+        }
+        Ok(())
+    }
 
-                    self.channel_map
-                        .insert(ServerChannelId(server_channel.id()), id);
-                    self.all_channels.push(id);
+    fn spawn_forwarded_channel_open(&mut self, id: Uuid, kind: ForwardedChannelKind) {
+        while self.pending_open_tasks.try_join_next().is_some() {}
+
+        let Some(handle) = self.session_handle.clone() else {
+            let _ = self.send_command(RCCommand::Channel(id, ChannelOperation::Close));
+            return;
+        };
+
+        self.pending_forwarded_channels.insert(id, Vec::new());
+        let forwarded_open_tx = self.forwarded_open_tx.clone();
+        let open_handle = handle.clone();
+        let open_fut = match &kind {
+            ForwardedChannelKind::Tcp(params) => {
+                let connected_address = params.connected_address.clone();
+                let connected_port = params.connected_port;
+                let originator_address = params.originator_address.clone();
+                let originator_port = params.originator_port;
+                async move {
+                    open_handle
+                        .channel_open_forwarded_tcpip(
+                            connected_address,
+                            connected_port,
+                            originator_address,
+                            originator_port,
+                        )
+                        .await
+                        .map(|ch| ServerChannelId(ch.id()))
+                        .map_err(|e| e.to_string())
                 }
+                .boxed()
+            }
+            ForwardedChannelKind::Streamlocal(params) => {
+                let socket_path = params.socket_path.clone();
+                async move {
+                    open_handle
+                        .channel_open_forwarded_streamlocal(socket_path)
+                        .await
+                        .map(|ch| ServerChannelId(ch.id()))
+                        .map_err(|e| e.to_string())
+                }
+                .boxed()
+            }
+            ForwardedChannelKind::Agent => async move {
+                open_handle
+                    .channel_open_agent()
+                    .await
+                    .map(|ch| ServerChannelId(ch.id()))
+                    .map_err(|e| e.to_string())
+            }
+            .boxed(),
+            ForwardedChannelKind::X11(originator_address, originator_port) => {
+                let originator_address = originator_address.clone();
+                let originator_port = *originator_port;
+                async move {
+                    open_handle
+                        .channel_open_x11(originator_address, originator_port)
+                        .await
+                        .map(|ch| ServerChannelId(ch.id()))
+                        .map_err(|e| e.to_string())
+                }
+                .boxed()
+            }
+        };
+
+        self.pending_open_tasks.spawn(async move {
+            await_forwarded_open_with_timeout(
+                open_fut,
+                FORWARDED_CHANNEL_OPEN_TIMEOUT,
+                |result| {
+                    let _ = forwarded_open_tx.send(Event::ForwardedChannelOpened {
+                        id,
+                        kind,
+                        result,
+                    });
+                },
+                |late_ch| async move {
+                    let _ = handle.close(late_ch.0).await;
+                },
+            )
+            .await;
+        });
+    }
+
+    async fn handle_forwarded_channel_opened(
+        &mut self,
+        id: Uuid,
+        kind: ForwardedChannelKind,
+        result: Result<ServerChannelId, String>,
+    ) -> Result<()> {
+        let queued = self
+            .pending_forwarded_channels
+            .remove(&id)
+            .unwrap_or_default();
+
+        let server_channel_id = match result {
+            Ok(ch_id) => ch_id,
+            Err(error) => {
+                debug!(channel=%id, %error, "Failed to open forwarded channel on client");
+                let _ = self.send_command(RCCommand::Channel(id, ChannelOperation::Close));
+                if self.pending_forwarded_channels.is_empty() {
+                    self.pending_client_channel_events.clear();
+                }
+                return Ok(());
+            }
+        };
+
+        self.channel_map.insert(server_channel_id, id);
+        self.all_channels.push(id);
+
+        match kind {
+            ForwardedChannelKind::Tcp(params) => {
+                let recorder = self
+                    .traffic_recorder_for(
+                        TrafficRecorderKey::Tcp(
+                            params.originator_address.clone(),
+                            params.originator_port,
+                        ),
+                        SshRecordingMetadata::ForwardedTcpIp {
+                            host: params.originator_address,
+                            port: params.originator_port as u16,
+                        },
+                    )
+                    .await;
+                if let Some(recorder) = recorder {
+                    #[allow(
+                        clippy::unwrap_used,
+                        reason = "static Ipv4Addr literal is known-valid"
+                    )]
+                    let mut recorder = recorder.connection(TrafficConnectionParams::Tcp {
+                        dst_addr: Ipv4Addr::from_str("2.2.2.2").unwrap(),
+                        dst_port: params.connected_port as u16,
+                        src_addr: Ipv4Addr::from_str("1.1.1.1").unwrap(),
+                        src_port: params.originator_port as u16,
+                    });
+                    if let Err(error) = recorder.write_connection_setup().await {
+                        error!(channel=%id, ?error, "Failed to record connection setup");
+                    }
+                    self.traffic_connection_recorders.insert(id, recorder);
+                }
+            }
+            ForwardedChannelKind::Streamlocal(params) => {
+                let recorder = self
+                    .traffic_recorder_for(
+                        TrafficRecorderKey::Socket(params.socket_path.clone()),
+                        SshRecordingMetadata::ForwardedSocket {
+                            path: params.socket_path.clone(),
+                        },
+                    )
+                    .await;
+                if let Some(recorder) = recorder {
+                    let mut recorder = recorder.connection(TrafficConnectionParams::Socket {
+                        socket_path: params.socket_path,
+                    });
+                    if let Err(error) = recorder.write_connection_setup().await {
+                        error!(channel=%id, ?error, "Failed to record connection setup");
+                    }
+                    self.traffic_connection_recorders.insert(id, recorder);
+                }
+            }
+            ForwardedChannelKind::Agent | ForwardedChannelKind::X11(_, _) => {}
+        }
+
+        let client_events = self
+            .pending_client_channel_events
+            .remove(&server_channel_id)
+            .unwrap_or_default();
+        if self.pending_forwarded_channels.is_empty() {
+            self.pending_client_channel_events.clear();
+        }
+
+        for ev in queued {
+            if let Err(err) = Box::pin(self.handle_remote_event(ev)).await {
+                debug!(channel=%id, ?err, "Replaying buffered forwarded channel event failed");
+            }
+        }
+        for ev in client_events {
+            if let Err(err) = Box::pin(self.handle_server_handler_event(ev)).await {
+                debug!(channel=%id, ?err, "Replaying buffered client forwarded event failed");
             }
         }
         Ok(())
@@ -1190,17 +1362,6 @@ impl ServerSession {
         });
 
         Ok(())
-    }
-
-    async fn maybe_with_session<'a, FN, FT, R>(&'a mut self, f: FN) -> Result<Option<R>>
-    where
-        FN: FnOnce(&'a mut russh::server::Handle) -> FT + 'a,
-        FT: futures::Future<Output = Result<R>>,
-    {
-        if let Some(handle) = &mut self.session_handle {
-            return Ok(Some(f(handle).await?));
-        }
-        Ok(None)
     }
 
     async fn _channel_open_direct_tcpip(
@@ -1568,7 +1729,6 @@ impl ServerSession {
                 ),
             );
         }
-        let _ = self.channel_writer.flush().await;
     }
 
     /// Append one structured shell-command audit record (mirrors the SqlAudit
@@ -1725,27 +1885,15 @@ impl ServerSession {
         let sid = server_channel_id.0;
         if let Some(session) = self.session_handle.clone() {
             self.channel_writer.write(
-                session,
+                session.clone(),
                 sid,
                 Bytes::copy_from_slice(b"\r\nGated: command blocked by policy\r\n"),
             );
+            // 126 == "command found but not executable" — the closest POSIX-ish
+            // exit code for "refused to run".
+            self.channel_writer.exit_status(session.clone(), sid, 126);
+            self.channel_writer.close(session, sid);
         }
-        let _ = self.channel_writer.flush().await;
-        // 126 == "command found but not executable" — the closest POSIX-ish
-        // exit code for "refused to run".
-        let _ = self
-            .maybe_with_session(|handle| async move {
-                handle
-                    .exit_status_request(sid, 126)
-                    .await
-                    .context("failed to send exit status")
-            })
-            .await;
-        let _ = self
-            .maybe_with_session(|handle| async move {
-                handle.close(sid).await.context("failed to close channel")
-            })
-            .await;
         self.remove_channel(&channel_id);
         Ok(())
     }
@@ -2621,8 +2769,12 @@ impl ServerSession {
     async fn _channel_close(&mut self, server_channel_id: ServerChannelId) -> Result<()> {
         let channel_id = self.map_channel(&server_channel_id)?;
         debug!(channel=%channel_id, "Closing channel");
-        self.send_command_and_wait(RCCommand::Channel(channel_id, ChannelOperation::Close))
-            .await?;
+        if self.client_disconnected.load(Ordering::Acquire) {
+            let _ = self.send_command(RCCommand::Channel(channel_id, ChannelOperation::Close));
+        } else {
+            self.send_command_and_wait(RCCommand::Channel(channel_id, ChannelOperation::Close))
+                .await?;
+        }
         self.finish_sftp_audit(&channel_id).await;
         self.remove_channel(&channel_id);
         Ok(())
@@ -2712,21 +2864,23 @@ impl ServerSession {
             .filter_map(|x| x.ok())
             .collect::<Vec<_>>();
 
-        let _ = self
-            .maybe_with_session(|handle| async move {
-                for ch in channels {
-                    let _ = handle.close(ch.0).await;
-                }
-                Ok(())
-            })
-            .await;
-
-        self.session_handle = None;
+        if let Some(handle) = self.session_handle.take() {
+            for ch in channels {
+                self.channel_writer.close(handle.clone(), ch.0);
+            }
+            self.channel_writer
+                .disconnect(handle, russh::Disconnect::ByApplication, String::new());
+        } else {
+            self.channel_writer.arm_stream_abort_after_drain();
+        }
     }
 }
 
 impl Drop for ServerSession {
     fn drop(&mut self) {
+        for task in self.bridge_tasks.drain(..) {
+            task.abort();
+        }
         if self.username.is_none()
             && let Some(attempts) = &self.auth_attempts
         {
@@ -2773,6 +2927,84 @@ impl Future for PendingCommand {
     }
 }
 
+/// Selects the next event for [`ServerSession`]:
+/// - Admin control commands (`SessionHandleCommand::Close`) always take
+///   precedence so they cannot be starved by data floods.
+/// - Once `client_disconnected` is set (after `ServerHandler::drop` has
+///   enqueued `ServerHandlerEvent::Disconnect` onto `handler_event_rx`), we
+///   bypass any `RCEvent::Output` backlog in `main_event_subscription` while
+///   still draining every queued client event (`Data`/`ExtendedData`/`Eof`/
+///   `Close`) in strict FIFO order right up to `Disconnect` (and any already
+///   ready `ForwardedChannelOpened` confirmations).
+/// - During normal operation, client and upstream streams are polled fairly.
+async fn next_session_event(
+    session_handle_rx: &mut UnboundedReceiver<SessionHandleCommand>,
+    forwarded_open_rx: &mut UnboundedReceiver<Event>,
+    handler_event_rx: &mut UnboundedReceiver<ServerHandlerEvent>,
+    main_event_subscription: &mut EventSubscription<Event>,
+    client_disconnected: &AtomicBool,
+    disconnect_notify: &Notify,
+) -> Option<Event> {
+    loop {
+        if let Ok(cmd) = session_handle_rx.try_recv() {
+            return Some(Event::Command(cmd));
+        }
+        if client_disconnected.load(Ordering::Acquire) {
+            if let Ok(opened) = forwarded_open_rx.try_recv() {
+                return Some(opened);
+            }
+            return handler_event_rx.recv().await.map(Event::ServerHandler);
+        }
+
+        let notified = disconnect_notify.notified();
+        tokio::pin!(notified);
+        if client_disconnected.load(Ordering::Acquire) {
+            continue;
+        }
+
+        tokio::select! {
+            Some(cmd) = session_handle_rx.recv() => return Some(Event::Command(cmd)),
+            Some(opened) = forwarded_open_rx.recv() => return Some(opened),
+            Some(ev) = handler_event_rx.recv() => return Some(Event::ServerHandler(ev)),
+            ev = main_event_subscription.recv() => return ev,
+            () = &mut notified => {
+                // Re-enter loop so `client_disconnected` path drains queued
+                // client events in FIFO order without touching output backlog.
+            }
+        }
+    }
+}
+
+/// Awaits a server-initiated `channel_open_*` with a bounded timeout. If the
+/// timeout elapses, `on_result` is immediately notified with a timeout error so
+/// the upstream channel can close, while the open future continues to be polled
+/// so any late `CHANNEL_OPEN_CONFIRMATION` from the client is immediately closed
+/// via `on_late_open` instead of leaking an orphan channel on the client.
+async fn await_forwarded_open_with_timeout<T, F, R, C, CF>(
+    open_fut: F,
+    timeout: Duration,
+    on_result: R,
+    on_late_open: C,
+) where
+    F: Future<Output = Result<T, String>>,
+    R: FnOnce(Result<T, String>),
+    C: FnOnce(T) -> CF,
+    CF: Future<Output = ()>,
+{
+    tokio::pin!(open_fut);
+    match tokio::time::timeout(timeout, &mut open_fut).await {
+        Ok(result) => on_result(result),
+        Err(_) => {
+            on_result(Err(
+                "timed out waiting for client channel open confirmation".to_string(),
+            ));
+            if let Ok(late_ch) = open_fut.await {
+                on_late_open(late_ch).await;
+            }
+        }
+    }
+}
+
 /// Ctrl-C while the target is still connecting. Only a terminal sends it as a
 /// `0x03` byte; on any other channel the byte is payload.
 fn is_connect_abort(connecting: bool, has_pty: bool, data: &[u8]) -> bool {
@@ -2780,8 +3012,23 @@ fn is_connect_abort(connecting: bool, has_pty: bool, data: &[u8]) -> bool {
 }
 
 #[cfg(test)]
+#[allow(clippy::expect_used, clippy::panic)]
 mod tests {
-    use super::sanitize_username;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    use bytes::Bytes;
+    use gated_common::eventhub::EventHub;
+    use tokio::sync::mpsc::unbounded_channel;
+    use tokio::sync::{Notify, oneshot};
+    use uuid::Uuid;
+
+    use super::{
+        Event, await_forwarded_open_with_timeout, next_session_event, sanitize_username,
+    };
+    use crate::RCEvent;
+    use crate::server::russh_handler::ServerHandlerEvent;
 
     #[test]
     fn sanitize_username_strips_crlf_and_escapes() {
@@ -2810,5 +3057,114 @@ mod tests {
         assert!(!is_connect_abort(true, false, &[3, 0, 0, 19]));
         assert!(!is_connect_abort(false, true, &[3]));
         assert!(!is_connect_abort(true, true, b"ls"));
+    }
+
+    #[tokio::test]
+    async fn forwarded_open_timeout_closes_late_confirmation() {
+        let (open_tx, open_rx) = oneshot::channel::<Result<u32, String>>();
+        let (result_tx, result_rx) = oneshot::channel::<Result<u32, String>>();
+        let (late_close_tx, late_close_rx) = oneshot::channel::<u32>();
+
+        let task = tokio::spawn(async move {
+            await_forwarded_open_with_timeout(
+                async move { open_rx.await.expect("open_tx dropped") },
+                Duration::from_millis(30),
+                move |res| {
+                    let _ = result_tx.send(res);
+                },
+                move |late_ch| async move {
+                    let _ = late_close_tx.send(late_ch);
+                },
+            )
+            .await;
+        });
+
+        let timed_out = tokio::time::timeout(Duration::from_secs(1), result_rx)
+            .await
+            .expect("timeout error should be delivered promptly")
+            .expect("result channel closed");
+        assert!(timed_out.is_err());
+
+        // Client confirms late after the timeout already expired.
+        open_tx.send(Ok(7u32)).expect("send late confirmation");
+
+        let closed_ch = tokio::time::timeout(Duration::from_secs(1), late_close_rx)
+            .await
+            .expect("late confirmation must trigger client channel close")
+            .expect("late_close channel closed");
+        assert_eq!(closed_ch, 7u32);
+        task.await.expect("task completed");
+    }
+
+    #[tokio::test]
+    async fn disconnect_drains_queued_client_events_before_ending_even_under_output_flood() {
+        let (_ctrl_tx, mut ctrl_rx) = unbounded_channel();
+        let (_fwd_tx, mut fwd_rx) = unbounded_channel();
+        let (handler_tx, mut handler_rx) = unbounded_channel();
+        let (hub, sender) = EventHub::setup();
+        let mut sub = hub.subscribe(|_| true).await;
+        let disconnected = Arc::new(AtomicBool::new(false));
+        let notify = Arc::new(Notify::new());
+
+        // Flood the main EventHub subscription with 1,000 upstream Output events.
+        let up_ch = Uuid::new_v4();
+        for _ in 0..1_000 {
+            sender
+                .send_once(Event::Client(RCEvent::Output(
+                    up_ch,
+                    Bytes::from_static(b"flood-chunk"),
+                )))
+                .await
+                .expect("send flood");
+        }
+
+        // Queue final client events + Disconnect in FIFO order, then signal
+        // client disconnect (matching ServerHandler::drop).
+        let (r1, _rx1) = oneshot::channel();
+        let (r2, _rx2) = oneshot::channel();
+        handler_tx
+            .send(ServerHandlerEvent::StreamlocalForward(
+                "/tmp/final-1".into(),
+                r1,
+            ))
+            .expect("send ev1");
+        handler_tx
+            .send(ServerHandlerEvent::CancelStreamlocalForward(
+                "/tmp/final-1".into(),
+                r2,
+            ))
+            .expect("send ev2");
+        handler_tx
+            .send(ServerHandlerEvent::Disconnect)
+            .expect("send disconnect");
+        disconnected.store(true, Ordering::Release);
+        notify.notify_one();
+
+        let mut seen = Vec::new();
+        for _ in 0..3 {
+            let ev = next_session_event(
+                &mut ctrl_rx,
+                &mut fwd_rx,
+                &mut handler_rx,
+                &mut sub,
+                &disconnected,
+                &notify,
+            )
+            .await
+            .expect("expected event");
+            match ev {
+                Event::ServerHandler(ServerHandlerEvent::StreamlocalForward(p, _)) => {
+                    assert_eq!(p, "/tmp/final-1");
+                    seen.push("ev1");
+                }
+                Event::ServerHandler(ServerHandlerEvent::CancelStreamlocalForward(p, _)) => {
+                    assert_eq!(p, "/tmp/final-1");
+                    seen.push("ev2");
+                }
+                Event::ServerHandler(ServerHandlerEvent::Disconnect) => seen.push("disconnect"),
+                other => panic!("unexpected event before disconnect drain finished: {other:?}"),
+            }
+        }
+        assert_eq!(seen, vec!["ev1", "ev2", "disconnect"]);
     }
 }

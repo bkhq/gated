@@ -1,4 +1,6 @@
 use std::fmt::Debug;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use bytes::Bytes;
 use gated_common::Secret;
@@ -6,7 +8,7 @@ use russh::keys::PublicKey;
 use russh::server::{Auth, ChannelOpenHandle, Handle, Msg, Session};
 use russh::{Channel, ChannelId, Pty, Sig};
 use tokio::sync::mpsc::UnboundedSender;
-use tokio::sync::oneshot;
+use tokio::sync::{Notify, oneshot};
 use tracing::*;
 
 use crate::common::{PtyRequest, ServerChannelId};
@@ -35,10 +37,10 @@ pub enum ServerHandlerEvent {
         Option<Secret<String>>,
         oneshot::Sender<Auth>,
     ),
-    Data(ServerChannelId, Bytes, oneshot::Sender<()>),
-    ExtendedData(ServerChannelId, Bytes, u32, oneshot::Sender<()>),
-    ChannelClose(ServerChannelId, oneshot::Sender<()>),
-    ChannelEof(ServerChannelId, oneshot::Sender<()>),
+    Data(ServerChannelId, Bytes),
+    ExtendedData(ServerChannelId, Bytes, u32),
+    ChannelClose(ServerChannelId),
+    ChannelEof(ServerChannelId),
     WindowChangeRequest(ServerChannelId, PtyRequest, oneshot::Sender<()>),
     Signal(ServerChannelId, Sig, oneshot::Sender<()>),
     ExecRequest(ServerChannelId, Bytes, oneshot::Sender<bool>),
@@ -56,6 +58,8 @@ pub enum ServerHandlerEvent {
 
 pub struct ServerHandler {
     pub event_tx: UnboundedSender<ServerHandlerEvent>,
+    pub disconnected: Arc<AtomicBool>,
+    pub disconnect_notify: Arc<Notify>,
 }
 
 #[derive(thiserror::Error, Debug)]
@@ -266,11 +270,7 @@ impl russh::server::Handler for ServerHandler {
         let channel = ServerChannelId(channel);
         let data = Bytes::from(data.to_vec());
 
-        let (tx, rx) = oneshot::channel();
-
-        self.send_event(ServerHandlerEvent::Data(channel, data, tx))?;
-
-        let _ = rx.await;
+        self.send_event(ServerHandlerEvent::Data(channel, data))?;
         Ok(())
     }
 
@@ -283,10 +283,8 @@ impl russh::server::Handler for ServerHandler {
     ) -> Result<(), Self::Error> {
         let channel = ServerChannelId(channel);
         let data = Bytes::from(data.to_vec());
-        let (tx, rx) = oneshot::channel();
 
-        self.send_event(ServerHandlerEvent::ExtendedData(channel, data, code, tx))?;
-        let _ = rx.await;
+        self.send_event(ServerHandlerEvent::ExtendedData(channel, data, code))?;
         Ok(())
     }
 
@@ -296,9 +294,7 @@ impl russh::server::Handler for ServerHandler {
         _session: &mut Session,
     ) -> Result<(), Self::Error> {
         let channel = ServerChannelId(channel);
-        let (tx, rx) = oneshot::channel();
-        self.send_event(ServerHandlerEvent::ChannelClose(channel, tx))?;
-        let _ = rx.await;
+        self.send_event(ServerHandlerEvent::ChannelClose(channel))?;
         Ok(())
     }
 
@@ -334,13 +330,7 @@ impl russh::server::Handler for ServerHandler {
         _session: &mut Session,
     ) -> Result<(), Self::Error> {
         let channel = ServerChannelId(channel);
-        let (tx, rx) = oneshot::channel();
-
-        self.event_tx
-            .send(ServerHandlerEvent::ChannelEof(channel, tx))
-            .map_err(|_| ServerHandlerError::ChannelSend)?;
-
-        let _ = rx.await;
+        self.send_event(ServerHandlerEvent::ChannelEof(channel))?;
         Ok(())
     }
 
@@ -586,6 +576,8 @@ impl Drop for ServerHandler {
     fn drop(&mut self) {
         debug!("Dropped");
         let _ = self.event_tx.send(ServerHandlerEvent::Disconnect);
+        self.disconnected.store(true, Ordering::Release);
+        self.disconnect_notify.notify_one();
     }
 }
 

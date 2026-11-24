@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 mod client;
 mod common;
+#[allow(dead_code)]
 mod compat;
 mod keys;
 pub mod known_hosts;

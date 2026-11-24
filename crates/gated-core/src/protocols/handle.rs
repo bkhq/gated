@@ -12,6 +12,12 @@ use crate::{SessionState, SharedDatabaseConnection, State};
 
 pub trait SessionHandle {
     fn close(&mut self);
+
+    /// Forcibly stop the session (aborting tasks and underlying transport if
+    /// graceful close cannot make progress). Defaults to [`Self::close`].
+    fn terminate(&mut self) {
+        self.close();
+    }
 }
 
 #[derive(Clone)]
