@@ -23,7 +23,7 @@ use russh::keys::{PrivateKey, PrivateKeyWithHashAlg, PublicKey, decode_secret_ke
 use russh::{MethodKind, Preferred, Sig, kex};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::{Mutex, oneshot};
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, JoinSet};
 use tracing::*;
 use uuid::Uuid;
 
@@ -146,7 +146,7 @@ pub struct RemoteClient {
     id: SessionId,
     tx: UnboundedSender<RCEvent>,
     session: Option<Arc<Mutex<Handle<ClientHandler>>>>,
-    channel_pipes: Arc<Mutex<HashMap<Uuid, UnboundedSender<ChannelOperation>>>>,
+    channel_pipes: HashMap<Uuid, UnboundedSender<ChannelOperation>>,
     pending_ops: Vec<(Uuid, ChannelOperation)>,
     pending_forwards: Vec<(String, u32)>,
     pending_streamlocal_forwards: Vec<String>,
@@ -154,7 +154,7 @@ pub struct RemoteClient {
     abort_rx: UnboundedReceiver<()>,
     inner_event_rx: UnboundedReceiver<InnerEvent>,
     inner_event_tx: UnboundedSender<InnerEvent>,
-    child_tasks: Vec<JoinHandle<Result<(), SshClientError>>>,
+    child_tasks: JoinSet<Uuid>,
     services: Services,
 }
 
@@ -176,14 +176,14 @@ impl RemoteClient {
             id,
             tx: event_tx,
             session: None,
-            channel_pipes: Arc::new(Mutex::new(HashMap::new())),
+            channel_pipes: HashMap::new(),
             pending_ops: vec![],
             pending_forwards: vec![],
             pending_streamlocal_forwards: vec![],
             state: RCState::NotInitialized,
             inner_event_rx,
             inner_event_tx: inner_event_tx.clone(),
-            child_tasks: vec![],
+            child_tasks: JoinSet::new(),
             services,
             abort_rx,
         };
@@ -251,17 +251,14 @@ impl RemoteClient {
             ChannelOperation::OpenDirectStreamlocal(path) => {
                 self.open_direct_streamlocal(channel_id, path).await?;
             }
-            op => {
-                let mut channel_pipes = self.channel_pipes.lock().await;
-                match channel_pipes.get(&channel_id) {
-                    Some(tx) => {
-                        if tx.send(op).is_err() {
-                            channel_pipes.remove(&channel_id);
-                        }
+            op => match self.channel_pipes.get(&channel_id) {
+                Some(tx) => {
+                    if tx.send(op).is_err() {
+                        self.channel_pipes.remove(&channel_id);
                     }
-                    None => debug!(channel=%channel_id, "operation for unknown channel"),
                 }
-            }
+                None => debug!(channel=%channel_id, "operation for unknown channel"),
+            },
         }
         Ok(())
     }
@@ -277,6 +274,12 @@ impl RemoteClient {
                                 debug!(event=?event, "event");
                                 if self.handle_event(event).await? {
                                     break
+                                }
+                            }
+                            Some(result) = self.child_tasks.join_next(), if !self.child_tasks.is_empty() => {
+                                match result {
+                                    Ok(id) => { self.channel_pipes.remove(&id); }
+                                    Err(_) => self.channel_pipes.retain(|_, tx| !tx.is_closed()),
                                 }
                             }
                             Some(_) = self.abort_rx.recv() => {
@@ -349,6 +352,25 @@ impl RemoteClient {
         Ok(false)
     }
 
+    fn spawn_channel(
+        &mut self,
+        id: Uuid,
+        tx: UnboundedSender<ChannelOperation>,
+        task: impl Future<Output = Result<(), SshClientError>> + Send + 'static,
+    ) -> io::Result<()> {
+        self.child_tasks
+            .build_task()
+            .name(&format!("SSH {} {:?} ops", self.id, id))
+            .spawn(async move {
+                if let Err(error) = task.await {
+                    debug!(channel=%id, %error, "Channel task ended with an error");
+                }
+                id
+            })?;
+        self.channel_pipes.insert(id, tx);
+        Ok(())
+    }
+
     async fn setup_server_initiated_channel(
         &mut self,
         channel: russh::Channel<russh::client::Msg>,
@@ -356,15 +378,10 @@ impl RemoteClient {
         let id = Uuid::new_v4();
 
         let (tx, rx) = unbounded_channel();
-        self.channel_pipes.lock().await.insert(id, tx);
 
         let session_channel = SessionChannel::new(channel, id, rx, self.tx.clone(), self.id);
 
-        self.child_tasks.push(
-            tokio::task::Builder::new()
-                .name(&format!("SSH {} {:?} ops", self.id, id))
-                .spawn(session_channel.run())?,
-        );
+        self.spawn_channel(id, tx, session_channel.run())?;
 
         Ok(id)
     }
@@ -735,19 +752,13 @@ impl RemoteClient {
 
     async fn open_shell(&mut self, channel_id: Uuid) -> Result<(), SshClientError> {
         if let Some(session) = &self.session {
-            let session = session.lock().await;
-            let channel = session.channel_open_session().await?;
+            let channel = session.lock().await.channel_open_session().await?;
 
             let (tx, rx) = unbounded_channel();
-            self.channel_pipes.lock().await.insert(channel_id, tx);
 
             let channel = SessionChannel::new(channel, channel_id, rx, self.tx.clone(), self.id);
-            self.child_tasks.push(
-                tokio::task::Builder::new()
-                    .name(&format!("SSH {} {:?} ops", self.id, channel_id))
-                    .spawn(channel.run())
-                    .map_err(|e| SshClientError::Other(Box::new(e)))?,
-            );
+            self.spawn_channel(channel_id, tx, channel.run())
+                .map_err(SshClientError::other)?;
         }
         Ok(())
     }
@@ -758,8 +769,9 @@ impl RemoteClient {
         params: DirectTCPIPParams,
     ) -> Result<(), SshClientError> {
         if let Some(session) = &self.session {
-            let session = session.lock().await;
             let channel = session
+                .lock()
+                .await
                 .channel_open_direct_tcpip(
                     params.host_to_connect,
                     params.port_to_connect,
@@ -769,16 +781,11 @@ impl RemoteClient {
                 .await?;
 
             let (tx, rx) = unbounded_channel();
-            self.channel_pipes.lock().await.insert(channel_id, tx);
 
             let channel =
                 DirectTCPIPChannel::new(channel, channel_id, rx, self.tx.clone(), self.id);
-            self.child_tasks.push(
-                tokio::task::Builder::new()
-                    .name(&format!("SSH {} {:?} ops", self.id, channel_id))
-                    .spawn(channel.run())
-                    .map_err(|e| SshClientError::Other(Box::new(e)))?,
-            );
+            self.spawn_channel(channel_id, tx, channel.run())
+                .map_err(SshClientError::other)?;
         }
         Ok(())
     }
@@ -789,20 +796,18 @@ impl RemoteClient {
         path: String,
     ) -> Result<(), SshClientError> {
         if let Some(session) = &self.session {
-            let session = session.lock().await;
-            let channel = session.channel_open_direct_streamlocal(path).await?;
+            let channel = session
+                .lock()
+                .await
+                .channel_open_direct_streamlocal(path)
+                .await?;
 
             let (tx, rx) = unbounded_channel();
-            self.channel_pipes.lock().await.insert(channel_id, tx);
 
             let channel =
                 DirectTCPIPChannel::new(channel, channel_id, rx, self.tx.clone(), self.id);
-            self.child_tasks.push(
-                tokio::task::Builder::new()
-                    .name(&format!("SSH {} {:?} ops", self.id, channel_id))
-                    .spawn(channel.run())
-                    .map_err(|e| SshClientError::Other(Box::new(e)))?,
-            );
+            self.spawn_channel(channel_id, tx, channel.run())
+                .map_err(SshClientError::other)?;
         }
         Ok(())
     }
@@ -875,9 +880,6 @@ impl RemoteClient {
 
 impl Drop for RemoteClient {
     fn drop(&mut self) {
-        for task in self.child_tasks.drain(..) {
-            task.abort();
-        }
         info!("Closed connection");
         debug!("Dropped");
     }
