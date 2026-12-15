@@ -10,7 +10,10 @@ use futures::StreamExt;
 use gated_common::TargetOptions;
 use gated_db_entities::{Target, TargetStatus};
 use sea_orm::sea_query::OnConflict;
-use sea_orm::{DatabaseConnection, DbErr, EntityTrait, Set};
+use sea_orm::{
+    ColumnTrait, DatabaseConnection, DbErr, EntityTrait, QueryFilter, QueryOrder, QuerySelect,
+    TransactionTrait,
+};
 use tokio::net::TcpStream;
 use tracing::warn;
 use uuid::Uuid;
@@ -49,17 +52,24 @@ pub async fn probe(host: &str, port: u16, timeout: Duration) -> Result<Duration,
     }
 }
 
-async fn check_one(target: Target::Model, now: DateTime<Utc>) -> TargetStatus::Model {
-    let address = serde_json::from_value::<TargetOptions>(target.options)
+fn stored_address(target: &Target::Model) -> Option<(String, u16)> {
+    serde_json::from_value::<TargetOptions>(target.options.clone())
         .ok()
         .as_ref()
-        .and_then(target_address);
+        .and_then(target_address)
+}
+
+async fn check_one(
+    id: Uuid,
+    address: &Option<(String, u16)>,
+    now: DateTime<Utc>,
+) -> TargetStatus::Model {
     let result = match address {
         None => Err("no address configured".to_owned()),
-        Some((host, port)) => probe(&host, port, CONNECT_TIMEOUT).await,
+        Some((host, port)) => probe(host, *port, CONNECT_TIMEOUT).await,
     };
     TargetStatus::Model {
-        target_id: target.id,
+        target_id: id,
         checked_at: now,
         reachable: result.is_ok(),
         latency_ms: result
@@ -76,31 +86,48 @@ pub async fn check_targets(
     targets: &[Target::Model],
 ) -> Result<Vec<TargetStatus::Model>, DbErr> {
     let now = Utc::now();
-    let results: Vec<TargetStatus::Model> = futures::stream::iter(targets.to_vec())
-        .map(|target| check_one(target, now))
+    let addresses: Vec<_> = targets.iter().map(|t| (t.id, stored_address(t))).collect();
+    let checked: Vec<_> = futures::stream::iter(addresses)
+        .map(|(id, address)| async move { (check_one(id, &address, now).await, address) })
         .buffer_unordered(CONCURRENCY)
         .collect()
         .await;
-    for status in &results {
-        TargetStatus::Entity::insert(TargetStatus::ActiveModel {
-            target_id: Set(status.target_id),
-            checked_at: Set(status.checked_at),
-            reachable: Set(status.reachable),
-            latency_ms: Set(status.latency_ms),
-            error: Set(status.error.clone()),
-        })
-        .on_conflict(
-            OnConflict::column(TargetStatus::Column::TargetId)
-                .update_columns([
-                    TargetStatus::Column::CheckedAt,
-                    TargetStatus::Column::Reachable,
-                    TargetStatus::Column::LatencyMs,
-                    TargetStatus::Column::Error,
-                ])
-                .to_owned(),
-        )
-        .exec(db)
-        .await?;
+    let mut results = Vec::with_capacity(checked.len());
+    // Five parameters per result. Lock in ID order only after all probes finish.
+    for batch in checked.chunks(100) {
+        let txn = db.begin().await?;
+        let current: HashMap<_, _> = Target::Entity::find()
+            .filter(Target::Column::Id.is_in(batch.iter().map(|(s, _)| s.target_id)))
+            .order_by_asc(Target::Column::Id)
+            .lock_exclusive()
+            .all(&txn)
+            .await?
+            .into_iter()
+            .map(|t| (t.id, stored_address(&t)))
+            .collect();
+        let mut valid = Vec::new();
+        for (status, address) in batch {
+            if current.get(&status.target_id) == Some(address) {
+                results.push(status.clone());
+                valid.push(TargetStatus::ActiveModel::from(status.clone()));
+            }
+        }
+        if !valid.is_empty() {
+            TargetStatus::Entity::insert_many(valid)
+                .on_conflict(
+                    OnConflict::column(TargetStatus::Column::TargetId)
+                        .update_columns([
+                            TargetStatus::Column::CheckedAt,
+                            TargetStatus::Column::Reachable,
+                            TargetStatus::Column::LatencyMs,
+                            TargetStatus::Column::Error,
+                        ])
+                        .to_owned(),
+                )
+                .exec_without_returning(&txn)
+                .await?;
+        }
+        txn.commit().await?;
     }
     Ok(results)
 }
@@ -182,7 +209,7 @@ pub async fn run_scheduler(services: crate::Services) {
 #[cfg(test)]
 mod tests {
     use gated_db_entities::Target::TargetKind;
-    use sea_orm::{ActiveModelTrait, Database};
+    use sea_orm::{ActiveModelTrait, Database, Set};
     use tokio::net::TcpListener;
 
     use super::*;
@@ -275,6 +302,43 @@ mod tests {
         let statuses = all_statuses(&db).await.expect("test");
         assert_eq!(statuses.len(), 2);
         assert!(!statuses[&up.id].reachable);
+    }
+
+    #[tokio::test]
+    async fn check_results_are_validated_and_written_in_batches() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let mut db = db().await;
+        let mut targets = Vec::new();
+        for n in 0..5 {
+            targets.push(ssh_target(&db, &format!("host-{n}"), closed_port().await).await);
+        }
+        let queries = Arc::new(AtomicUsize::new(0));
+        let counter = queries.clone();
+        db.set_metric_callback(move |_| {
+            counter.fetch_add(1, Ordering::Relaxed);
+        });
+        let results = check_targets(&db, &targets).await.expect("test");
+        assert_eq!(results.len(), targets.len());
+        assert_eq!(queries.load(Ordering::Relaxed), 2);
+    }
+
+    #[tokio::test]
+    async fn stale_checks_do_not_restore_status_after_change_or_deletion() {
+        let db = db().await;
+        let old = ssh_target(&db, "changed", closed_port().await).await;
+        let removed = ssh_target(&db, "removed", closed_port().await).await;
+        let mut changed: Target::ActiveModel = old.clone().into();
+        changed.options = Set(serde_json::json!({"ssh":{"host":"localhost","port":2222}}));
+        changed.update(&db).await.expect("test");
+        Target::Entity::delete_by_id(removed.id)
+            .exec(&db)
+            .await
+            .expect("test");
+        let results = check_targets(&db, &[old, removed]).await.expect("test");
+        assert!(results.is_empty());
+        assert!(all_statuses(&db).await.expect("test").is_empty());
     }
 
     #[tokio::test]

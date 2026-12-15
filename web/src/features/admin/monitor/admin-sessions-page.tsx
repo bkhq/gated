@@ -1,6 +1,6 @@
 import type { TFunction } from 'i18next'
 import type { ManagementSession } from '@/shared/lib/api/management-sessions'
-import type { LiveSession } from '@/shared/types/domain'
+import type { LiveSession, TargetKind } from '@/shared/types/domain'
 import { useQueryClient } from '@tanstack/react-query'
 import { useNavigate, useSearch } from '@tanstack/react-router'
 import { Activity, Download, Eye, FileText, MoreHorizontal, Play, RefreshCw, Search, Trash2, X } from 'lucide-react'
@@ -16,6 +16,7 @@ import {
   useRevokeManagementSession,
 } from '@/features/sessions/hooks/use-sessions-queries'
 import { useSessionsStream } from '@/features/sessions/hooks/use-sessions-stream'
+import { PROTOCOL_OPTIONS } from '@/features/targets/lib/protocols'
 import { ConfirmDialog } from '@/features/user/_credential-primitives'
 import { BulkActionBar } from '@/shared/components/bulk-action-bar'
 import { CopyableId } from '@/shared/components/copyable-id'
@@ -38,29 +39,26 @@ import { Table, TBody, TD, TH, THead, TR } from '@/shared/ui/table'
 import { Tabs, TabsList, TabsTrigger } from '@/shared/ui/tabs'
 
 type SessionTab = 'live' | 'past' | 'management'
-type ProtocolFilter = 'all' | 'ssh' | 'mysql' | 'pg' | 'http'
+type ProtocolFilter = 'all' | TargetKind
 type RangeFilter = 'any' | '1h' | '24h' | '7d'
 
 const PAST_PAGE_SIZE = 50
 
 const RANGE_MS: Record<Exclude<RangeFilter, 'any'>, number> = { '1h': 3_600_000, '24h': 86_400_000, '7d': 604_800_000 }
 
-const PROTOCOL_PARAM = { ssh: 'ssh', mysql: 'mysql', pg: 'postgres', http: 'http' } as const
-
 type ViaFilter = 'all' | 'user' | 'ticket'
 
+const PROTOCOL_NAMES: Record<TargetKind, string[]> = {
+  ssh: ['ssh', 'webssh', 'websftp'],
+  mysql: ['mysql', 'webmysql'],
+  postgres: ['pg', 'postgres', 'postgresql', 'webpostgresql'],
+  http: ['http', 'kubernetes'],
+  rdp: ['rdp', 'webrdp'],
+  vnc: ['vnc', 'webvnc'],
+}
+
 function matchesProtocol(session: LiveSession, filter: ProtocolFilter) {
-  if (filter === 'all') {
-    return true
-  }
-  const p = session.protocol.toLowerCase()
-  switch (filter) {
-    case 'ssh': return p.startsWith('ssh')
-    case 'mysql': return p.startsWith('mysql')
-    case 'pg': return p.startsWith('pg') || p.startsWith('postgres')
-    case 'http': return p.startsWith('http') || p.startsWith('kubernetes')
-    default: return true
-  }
+  return filter === 'all' || PROTOCOL_NAMES[filter].includes(session.protocol.toLowerCase())
 }
 
 function matchesRange(session: LiveSession, filter: RangeFilter) {
@@ -78,7 +76,7 @@ function countLiveByProtocol(live: LiveSession[]) {
   for (const session of live) {
     if (matchesProtocol(session, 'ssh'))
       ssh += 1
-    else if (matchesProtocol(session, 'mysql') || matchesProtocol(session, 'pg'))
+    else if (matchesProtocol(session, 'mysql') || matchesProtocol(session, 'postgres'))
       db += 1
   }
   return { ssh, db, other: live.length - ssh - db }
@@ -131,7 +129,7 @@ export function AdminSessionsPage() {
   const pastQuery = usePastSessions({
     offset: pastOffset,
     limit: PAST_PAGE_SIZE,
-    protocol: protocol === 'all' ? undefined : PROTOCOL_PARAM[protocol],
+    protocol: protocol === 'all' ? undefined : protocol,
     search: serverQuery,
     since,
     ticketId: ticketScope,
@@ -466,10 +464,7 @@ export function AdminSessionsPage() {
             onValueChange={value => changeProtocol(value as ProtocolFilter)}
             options={[
               { value: 'all', label: t('monitor.sessions.filter.allProtocols') },
-              { value: 'ssh', label: 'SSH' },
-              { value: 'mysql', label: 'MySQL' },
-              { value: 'pg', label: 'PostgreSQL' },
-              { value: 'http', label: 'HTTP' },
+              ...PROTOCOL_OPTIONS,
             ]}
           />
           <Select

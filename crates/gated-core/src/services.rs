@@ -564,6 +564,71 @@ mod shutdown_tests {
     }
 
     #[tokio::test]
+    async fn retention_retries_recordings_before_deleting_the_session() {
+        use sea_orm::{ActiveModelTrait, Set};
+
+        let services = services_with_recordings().await;
+        let mut db = services.db_required().await.expect("db");
+        let mut recordings = services.recordings.lock().await;
+        let id = Uuid::new_v4();
+        let past = chrono::Utc::now() - chrono::Duration::days(2);
+        Session::ActiveModel {
+            id: Set(id),
+            started: Set(past),
+            ended: Set(Some(past)),
+            protocol: Set("WebVNC".into()),
+            remote_address: Set("localhost".into()),
+            ..Default::default()
+        }
+        .insert(&db)
+        .await
+        .expect("session");
+        Recording::ActiveModel {
+            id: Set(Uuid::new_v4()),
+            name: Set("screen".into()),
+            session_id: Set(id),
+            started: Set(past),
+            ended: Set(Some(past)),
+            kind: Set(Recording::RecordingKind::Desktop),
+            metadata: Set("{}".into()),
+        }
+        .insert(&db)
+        .await
+        .expect("recording");
+        let path = recordings.path_for(&id, "screen");
+        std::fs::create_dir_all(&path).expect("block unlink");
+        let day = Duration::from_secs(86400);
+        crate::db::cleanup_db(&mut db, &mut recordings, &day, &day)
+            .await
+            .expect("cleanup");
+        assert!(
+            Recording::Entity::find()
+                .one(&db)
+                .await
+                .expect("query")
+                .is_some()
+        );
+        assert!(
+            Session::Entity::find_by_id(id)
+                .one(&db)
+                .await
+                .expect("query")
+                .is_some()
+        );
+        std::fs::remove_dir(path).expect("unblock unlink");
+        crate::db::cleanup_db(&mut db, &mut recordings, &day, &day)
+            .await
+            .expect("retry");
+        assert!(
+            Session::Entity::find_by_id(id)
+                .one(&db)
+                .await
+                .expect("query")
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
     async fn shutdown_closes_sessions_and_flushes_recordings() {
         let services = services_with_recordings().await;
         let (handle, closed) = register_session(&services).await;

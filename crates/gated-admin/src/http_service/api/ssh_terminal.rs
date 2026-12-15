@@ -1163,14 +1163,24 @@ pub(super) async fn cleanup_empty_session(services: &Services, session_id: uuid:
     let Ok(db) = gated_core::db_required(&services.db).await else {
         return;
     };
-    if let Ok(recs) = gated_db_entities::Recording::Entity::find()
+    let recs = match gated_db_entities::Recording::Entity::find()
         .filter(gated_db_entities::Recording::Column::SessionId.eq(session_id))
         .all(&db)
         .await
     {
+        Ok(recs) => recs,
+        Err(error) => {
+            warn!(%session_id, %error, "Could not list empty session recordings");
+            return;
+        }
+    };
+    {
         let recordings = services.recordings.lock().await;
         for r in &recs {
-            let _ = recordings.remove(&session_id, &r.name).await;
+            if let Err(error) = recordings.remove(&session_id, &r.name).await {
+                warn!(%session_id, %error, "Deferring empty session cleanup to retention");
+                return;
+            }
         }
     }
     let _ = gated_db_entities::Recording::Entity::delete_many()
@@ -1185,6 +1195,54 @@ pub(super) async fn cleanup_empty_session(services: &Services, session_id: uuid:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn empty_session_cleanup_preserves_failed_recordings() {
+        use gated_common::{GatedConfig, GlobalParams, Secret};
+        use gated_db_entities::{Recording, Session};
+        use sea_orm::{ConnectionTrait, EntityTrait};
+
+        let id = Uuid::new_v4();
+        let root = std::env::temp_dir().join(format!("gated-empty-{id}"));
+        std::fs::create_dir_all(&root).expect("root");
+        let path = root.join("config.yaml");
+        std::fs::write(&path, "").expect("config");
+        let params = GlobalParams::new(path, false).expect("params");
+        let mut config = GatedConfig {
+            store: Default::default(),
+        };
+        config.store.database_url = Secret::new("sqlite:data/db".into());
+        let services = Services::new(config, None, params, None)
+            .await
+            .expect("services");
+        services.open_db_legacy().await.expect("open");
+        let db = services.db_required().await.expect("db");
+        db.execute_unprepared(&format!(
+            "INSERT INTO sessions (id,remote_address,started,protocol) VALUES (X'{0}','localhost',CURRENT_TIMESTAMP,'WebSSH');
+             INSERT INTO recordings (id,session_id,name,started,kind,metadata) VALUES (randomblob(16),X'{0}','shell',CURRENT_TIMESTAMP,'terminal','{{}}');",
+            id.simple()
+        )).await.expect("seed");
+        let file = services.recordings.lock().await.path_for(&id, "shell");
+        std::fs::create_dir_all(&file).expect("block unlink");
+        cleanup_empty_session(&services, id).await;
+        assert!(
+            Recording::Entity::find()
+                .one(&db)
+                .await
+                .expect("recording")
+                .is_some()
+        );
+        std::fs::remove_dir(file).expect("unblock unlink");
+        cleanup_empty_session(&services, id).await;
+        assert!(
+            Session::Entity::find_by_id(id)
+                .one(&db)
+                .await
+                .expect("session")
+                .is_none()
+        );
+    }
 
     #[test]
     fn slot_is_released_when_the_guard_is_dropped() {

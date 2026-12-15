@@ -66,6 +66,10 @@ describe("API Targets - Reachability status", () => {
     await api.createPasswordCredential(user.id, { password: "123" });
     await api.addUserRole(user.id, role.id);
     await api.addTargetRole(down.id, role.id);
+    // Two active roles grant the same target. The list must contain it once.
+    const extra = await api.createRole({ name: `second-${suffix}` });
+    await api.addUserRole(user.id, extra.id);
+    await api.addTargetRole(down.id, extra.id);
     const login = await fetch(`${url}/api/auth/login`, {
       method: "POST", headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ username: user.username, password: "123" }), tls: { rejectUnauthorized: false },
@@ -88,6 +92,20 @@ describe("API Targets - Reachability status", () => {
     expect((await admin("DELETE", `/targets/${down.id}`)).status).toBe(204);
     const after = await admin("GET", "/targets/status");
     expect(after.body.map((s: any) => s.target_id)).not.toContain(down.id);
+  });
+
+  test("only a change of endpoint invalidates reachability", async () => {
+    const up = await target(wg.httpPort);
+    await admin("POST", "/targets/check", { target_ids: [up.id] });
+    const update = (port: number) => adminClient(url).updateTarget(up.id, {
+      name: "edited-" + up.name,
+      options: { kind: "Ssh", host: "127.0.0.1", port, username: "root", auth: sshPublicKeyAuth() },
+    });
+    const checked = async () => (await admin("GET", "/targets/status")).body.some((s: any) => s.target_id === up.id);
+    await update(wg.httpPort);
+    expect(await checked()).toBe(true);
+    await update(1);
+    expect(await checked()).toBe(false);
   });
 
   test("rejects empty and oversized requests", async () => {

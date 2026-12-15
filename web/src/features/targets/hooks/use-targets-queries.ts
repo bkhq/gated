@@ -418,17 +418,41 @@ export function useCreateTarget() {
   })
 }
 
+function targetUpdateRequest(existing: AdminTarget, patch: Partial<TargetDraft>): AdminTargetDataRequest {
+  const draft: TargetDraft = { ...adminTargetToDomain(existing), ...patch, accounts: patch.accounts }
+  if (draft.accounts?.length) {
+    const primary = draft.accounts[0]?.account_id
+    const secondary = existing.accounts.filter(a => a.role !== 'primary' && a.account_id !== primary)
+    draft.accounts = [...draft.accounts, ...secondary]
+    draft.user = ''
+    draft.domain = undefined
+    draft.inlineAuth = undefined
+  }
+
+  const request = draftToApiRequest(draft)
+  const stored = existing.options
+  // The form only models part of each protocol's configuration.
+  const options: AdminTargetOptions = { ...stored, ...request.options }
+  if ('tls' in options && 'tls' in stored) {
+    const changedScheme = options.kind === 'Http' && stored.kind === 'Http'
+      && options.url.split(':')[0] !== stored.url.split(':')[0]
+    options.tls = changedScheme ? { ...stored.tls, mode: options.tls.mode } : stored.tls
+  }
+  if (options.kind === 'Http' && stored.kind === 'Http') {
+    if (draft.accounts?.length)
+      options.ca_certificate = undefined
+    else if (!patch.inlineAuth)
+      options.upstream_auth = stored.upstream_auth
+  }
+  return { ...request, options, rate_limit_bytes_per_second: existing.rate_limit_bytes_per_second }
+}
+
 export function useUpdateTarget() {
   const qc = useQueryClient()
   return useMutation<Target | null, ApiError, { id: string, patch: Partial<TargetDraft>, roleIds?: string[] }>({
     mutationFn: async ({ id, patch, roleIds }) => {
       const existing = await getAdminTarget(id)
-      const merged: TargetDraft = {
-        ...adminTargetToDomain(existing),
-        ...patch,
-        name: patch.name ?? existing.name,
-      }
-      const req = draftToApiRequest(merged)
+      const req = targetUpdateRequest(existing, patch)
       const updated = await updateAdminTarget(id, req)
       if (roleIds)
         await syncTargetRoles(id, roleIds)

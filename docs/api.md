@@ -397,7 +397,7 @@ The browser desktop for `Rdp` and `Vnc` targets. See `docs/architecture/protocol
 
 #### `GET /admin/api/sessions` — `get_sessions` [OAS]
 
-- Query: `offset?: u64` (default 0), `limit?: u64` (default 100), `active_only?: bool` (default false), `closed_only?: bool` (default false, ended sessions only), `logged_in_only?: bool` (default false), `protocol?: ssh|mysql|postgres|http` (protocol family, including the matching web terminals/SFTP; unknown values return nothing), `search?: string` (matches the username or target snapshot, and the session id for a full UUID), `since?: RFC3339` (started at or after), `target_id?: uuid`, `username?: string` (exact match).
+- Query: `offset?: u64` (default 0), `limit?: u64` (default 100), `active_only?: bool` (default false), `closed_only?: bool` (default false, ended sessions only), `logged_in_only?: bool` (default false), `protocol?: ssh|mysql|postgres|http|rdp|vnc` (protocol family, including the matching web terminals/SFTP; unknown values return nothing), `search?: string` (matches the username or target snapshot, and the session id for a full UUID), `since?: RFC3339` (started at or after), `target_id?: uuid`, `username?: string` (exact match).
 - Session rows are written only when authentication succeeds. A connection whose authentication fails creates no session and writes one `auth_login_rejected` audit entry instead (`protocol`, `username`, `target`, `client_ip`, plus `methods` for SSH).
 - Responses: `200 OK` `Json<PaginatedResponse<SessionSnapshot>>`.
 

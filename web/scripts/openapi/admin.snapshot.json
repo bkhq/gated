@@ -1670,7 +1670,7 @@
           {
             "name": "protocol",
             "in": "query",
-            "description": "Protocol family: `ssh`, `mysql`, `postgres` or `http`.",
+            "description": "Protocol family: `ssh`, `mysql`, `postgres`, `http`, `rdp` or `vnc`.",
             "required": false,
             "schema": {
               "type": "string"

@@ -373,7 +373,7 @@
 
 #### `GET /admin/api/sessions` — `get_sessions` [OAS]
 
-- Query：`offset?: u64`（默认 0）、`limit?: u64`（默认 100）、`active_only?: bool`（默认 false）、`closed_only?: bool`（默认 false，仅已结束）、`logged_in_only?: bool`（默认 false）、`protocol?: ssh|mysql|postgres|http`（协议族，含对应的 Web 终端/SFTP；未知值返回空）、`search?: string`（匹配用户名或目标快照，完整 UUID 时也匹配会话 ID）、`since?: RFC3339`（开始时间不早于）、`target_id?: uuid`、`username?: string`（精确匹配）。
+- Query：`offset?: u64`（默认 0）、`limit?: u64`（默认 100）、`active_only?: bool`（默认 false）、`closed_only?: bool`（默认 false，仅已结束）、`logged_in_only?: bool`（默认 false）、`protocol?: ssh|mysql|postgres|http|rdp|vnc`（协议族，含对应的 Web 终端/SFTP；未知值返回空）、`search?: string`（匹配用户名或目标快照，完整 UUID 时也匹配会话 ID）、`since?: RFC3339`（开始时间不早于）、`target_id?: uuid`、`username?: string`（精确匹配）。
 - 会话记录在认证成功时才写入；认证失败的连接不产生会话，改为写一条 `auth_login_rejected` 审计日志（`protocol`、`username`、`target`、`client_ip`，SSH 另有 `methods`），每个失败连接一条。
 - Responses：`200 OK` `Json<PaginatedResponse<SessionSnapshot>>`。
 

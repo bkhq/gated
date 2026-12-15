@@ -636,3 +636,7 @@ Accounts can be cloned. `POST /admin/api/accounts` accepts `clone_from`: secrets
 ## 2026-11-14 02:40 [progress]
 
 Cloning an account from a browser session is confirmed with the current password or a one-time code every time: the open step-up window does not cover it, and `POST /admin/api/accounts` with `clone_from` answers `400 confirmation is required` without one. Attempts are counted against the source account, as for reveal. API tokens are unaffected. The step-up prompt (accounts, and every other place that uses it) offers the two factors as tabs instead of a dropdown; a user with only one factor sees no tabs. Tests: `tests/api/accounts/crud.test.ts` (create inside the window passes, unconfirmed clone 400, wrong password 401, confirmed 201), dialog tests, browser check in zh-CN.
+
+## 2026-12-15 15:09 [progress]
+
+Session cleanup now deletes only the audited selection and retains metadata when a recording cannot be removed. Editing a target preserves unchanged options, limits, extra accounts and role mappings. Changed endpoints discard old reachability results. Desktop links open the viewer and protocol filters include web and desktop sessions. Account selectors load every page and inventory endpoints batch their queries. With 500 local targets, the portal used five queries instead of 2,004. The [implementation record](plan/20261215-1417-gated-architecture-review.md) includes the comparison and verification results. All 458 Rust tests, 619 web tests and 84 selected integration cases passed.

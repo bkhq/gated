@@ -172,7 +172,7 @@ it('requires the secret for manual credentials on create', async () => {
 
 it('keeps the stored secret when editing an inline target with a blank field', async () => {
   const inlineTarget: TargetWithAccounts = { ...target, accounts: [], inlineAuth: { method: 'key', privateKey: '', passphrase: '' } }
-  api.getAdminTarget.mockResolvedValue(createdSsh)
+  api.getAdminTarget.mockResolvedValue({ ...createdSsh, options: { ...createdSsh.options, auth: { kind: 'PublicKey', private_key_pem: undefined, passphrase: undefined } } })
   api.updateAdminTarget.mockResolvedValue(createdSsh)
   const onClose = vi.fn()
   renderDrawer({ mode: 'edit', target: inlineTarget, onClose })
@@ -182,7 +182,7 @@ it('keeps the stored secret when editing an inline target with a blank field', a
 
   await waitFor(() => expect(onClose).toHaveBeenCalled())
   expect(api.updateAdminTarget).toHaveBeenCalledWith('t-1', expect.objectContaining({
-    accounts: [],
+    accounts: undefined,
     options: expect.objectContaining({ auth: { kind: 'PublicKey', private_key_pem: undefined, passphrase: undefined } }),
   }))
 })
@@ -226,4 +226,32 @@ it('a VNC target has no username and can opt in to keystroke recording', async (
   expect(api.createAdminTarget).toHaveBeenCalledWith(expect.objectContaining({
     options: { kind: 'Vnc', host: '10.0.0.1', port: 5900, password: 'pw', record_keystrokes: true },
   }))
+})
+
+it('editing a description keeps secondary bindings, database options and rate limit', async () => {
+  const accounts = [
+    { account_id: 3, role: 'primary' as const, account_name: 'app', kind: 'mysql' },
+    { account_id: 4, role: 'fallback' as const, account_name: 'backup', kind: 'mysql' },
+  ]
+  const options = { kind: 'MySql', host: target.host, port: 3306, username: '', readonly: false, tls: { mode: 'Required', verify: true }, default_database_name: 'reporting' }
+  const stored = { ...createdSsh, id: target.id, options, accounts, rate_limit_bytes_per_second: 8192 }
+  api.getAdminTarget.mockResolvedValue(stored)
+  api.updateAdminTarget.mockResolvedValue(stored)
+  renderDrawer({ mode: 'edit', target: { ...target, kind: 'mysql', port: 3306, user: '', accounts } })
+  fireEvent.change(screen.getByLabelText('fields.description'), { target: { value: 'edited' } })
+  fireEvent.click(screen.getByRole('button', { name: 'actions.save' }))
+  await waitFor(() => expect(api.updateAdminTarget).toHaveBeenCalled())
+  const body = api.updateAdminTarget.mock.calls[0]?.[1]
+  expect(body.accounts).toBeUndefined()
+  expect(body).toMatchObject({ description: 'edited', options, rate_limit_bytes_per_second: 8192 })
+})
+
+it('switching a bound target to manual login explicitly removes bindings', async () => {
+  api.getAdminTarget.mockResolvedValue({ ...createdSsh, accounts: target.accounts })
+  api.updateAdminTarget.mockResolvedValue(createdSsh)
+  renderDrawer({ mode: 'edit', target })
+  switchToManualCredentials()
+  fireEvent.change(screen.getByLabelText('targets.form.auth.password'), { target: { value: 'new-password' } })
+  fireEvent.click(screen.getByRole('button', { name: 'actions.save' }))
+  await waitFor(() => expect(api.updateAdminTarget).toHaveBeenCalledWith(target.id, expect.objectContaining({ accounts: [] })))
 })

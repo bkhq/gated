@@ -27,6 +27,8 @@ pub trait ConfigProvider {
 
     async fn list_targets(&mut self) -> Result<Vec<Target>, GatedError>;
 
+    async fn list_targets_for_user(&mut self, username: &str) -> Result<Vec<Target>, GatedError>;
+
     async fn get_user(&mut self, username: &str) -> Result<Option<User>, GatedError>;
 
     async fn get_target(&mut self, name: &str) -> Result<Option<Target>, GatedError>;

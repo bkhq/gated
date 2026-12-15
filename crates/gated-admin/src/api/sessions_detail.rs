@@ -12,7 +12,7 @@ use gated_db_entities::{LogEntry, Recording, Session};
 use sea_orm::ActiveValue::Set;
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, ConnectionTrait, EntityTrait, PaginatorTrait, QueryFilter,
-    QueryOrder,
+    QueryOrder, TransactionTrait,
 };
 use tokio::sync::{Mutex, RwLock};
 use uuid::Uuid;
@@ -195,19 +195,20 @@ async fn api_delete_session(
     {
         let recordings = recordings.lock().await;
         for r in &recs {
-            // File may already be gone (recording disabled / never written).
-            let _ = recordings.remove(&id.0, &r.name).await;
+            recordings.remove(&id.0, &r.name).await?;
         }
     }
+    let txn = db.begin().await?;
     Recording::Entity::delete_many()
         .filter(Recording::Column::SessionId.eq(id.0))
-        .exec(&db)
+        .exec(&txn)
         .await?;
     LogEntry::Entity::delete_many()
         .filter(LogEntry::Column::SessionId.eq(id.0))
-        .exec(&db)
+        .exec(&txn)
         .await?;
-    Session::Entity::delete_by_id(id.0).exec(&db).await?;
+    Session::Entity::delete_by_id(id.0).exec(&txn).await?;
+    txn.commit().await?;
 
     Ok(DeleteSessionResponse::Ok)
 }

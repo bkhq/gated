@@ -13,7 +13,14 @@ export type RevealConfirmation = Schemas['RevealConfirmation']
 export type AccountStepUpStatus = Schemas['StepUpStatus']
 
 export async function listAdminAccounts(signal?: AbortSignal): Promise<AdminAccountSummary[]> {
-  return adminApi.get<AdminAccountSummary[]>('/accounts', signal)
+  const size = 500
+  const accounts: AdminAccountSummary[] = []
+  for (let page = 1; ; page++) {
+    const rows = await adminApi.get<AdminAccountSummary[]>(`/accounts?page=${page}&page_size=${size}`, signal)
+    accounts.push(...rows)
+    if (rows.length < size)
+      return accounts
+  }
 }
 
 export async function getAdminAccount(id: number, signal?: AbortSignal): Promise<AdminAccountDetail> {

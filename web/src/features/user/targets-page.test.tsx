@@ -82,7 +82,7 @@ it('cards hide the ungrouped label, connect terminal targets and offer details f
   expect(screen.getByText('prod')).toBeTruthy()
   expect(screen.getAllByRole('button', { name: 'actions.connect' })).toHaveLength(3)
   fireEvent.click(screen.getAllByRole('button', { name: 'actions.connect' })[0]!)
-  expect(state.openTerminalTab).toHaveBeenCalledWith({ type: 'terminal', kind: 'mysql', targetId: 't2', targetName: 'db-01' })
+  expect(state.openTerminalTab).toHaveBeenCalledWith({ type: 'sql', kind: 'mysql', targetId: 't2', targetName: 'db-01' })
   expect(state.navigate).toHaveBeenCalledWith({ to: '/sessions' })
   fireEvent.click(screen.getByRole('button', { name: 'actions.details' }))
   expect(state.navigate).toHaveBeenLastCalledWith({ to: '/targets/$targetId', params: { targetId: 't4' } })

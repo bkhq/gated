@@ -126,3 +126,8 @@ it('scopes the list to one ticket from the route', () => {
   expect(screen.getByText('仅显示临时授权 t-1 的会话')).toBeTruthy()
   state.search = {}
 })
+
+it('counts browser sessions in their protocol families', () => {
+  renderPage(['SSH', 'WebSSH', 'WebSFTP', 'WebMySQL', 'WebPostgreSQL', 'WebRDP', 'WebVNC'].map((protocol, i) => session(String(i), protocol)))
+  expect(screen.getByText('3 SSH · 2 DB · 2 其他')).toBeTruthy()
+})

@@ -8,6 +8,7 @@ import { useTargetGroups } from '@/features/target-groups/hooks/use-target-group
 import { DeleteTargetDialog, HostKeysDialog, TargetCard, TargetFormDrawer, TargetRow, TargetViewToggle } from '@/features/targets/components'
 import { useTargetView } from '@/features/targets/hooks/use-target-view'
 import { useCheckTargets, useTargets, useTargetStatuses } from '@/features/targets/hooks/use-targets-queries'
+import { PROTOCOL_OPTIONS } from '@/features/targets/lib/protocols'
 import { BulkActionBar } from '@/shared/components/bulk-action-bar'
 import { PageHeader } from '@/shared/components/page-header'
 import { Pager } from '@/shared/components/pager'
@@ -186,10 +187,7 @@ function TargetsView({ groupFilter, onGroupFilter }: { groupFilter: string, onGr
           aria-label={t('fields.protocol')}
           options={[
             { value: 'all', label: t('targets.filters.allProtocols') },
-            { value: 'ssh', label: 'SSH' },
-            { value: 'mysql', label: 'MySQL' },
-            { value: 'postgres', label: 'PostgreSQL' },
-            { value: 'http', label: 'HTTP' },
+            ...PROTOCOL_OPTIONS,
           ]}
         />
         <Select

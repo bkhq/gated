@@ -1,4 +1,3 @@
-import type { TerminalKind } from '@/features/terminal/codec'
 import type { Target } from '@/shared/types/domain'
 import { useNavigate } from '@tanstack/react-router'
 import { AlertOctagon, ArrowDown, ArrowUp, ArrowUpDown, Search, ServerCog, Terminal } from 'lucide-react'
@@ -9,8 +8,10 @@ import { TargetCard, TargetViewToggle } from '@/features/targets/components'
 import { TargetKindIcon } from '@/features/targets/components/target-kind-icon'
 import { TargetStatusIndicator } from '@/features/targets/components/target-status-indicator'
 import { TargetUserAction } from '@/features/targets/components/target-user-action'
+import { useConnectTarget } from '@/features/targets/hooks/use-connect-target'
 import { useTargetView } from '@/features/targets/hooks/use-target-view'
 import { useMyTargets } from '@/features/targets/hooks/use-targets-queries'
+import { PROTOCOL_OPTIONS } from '@/features/targets/lib/protocols'
 import { formatTargetAddress } from '@/features/targets/lib/target-address'
 import { targetGroupOptions } from '@/features/targets/lib/target-group'
 import { EmptyState } from '@/shared/components/empty-state'
@@ -23,20 +24,11 @@ import { Input } from '@/shared/ui/input'
 import { Select } from '@/shared/ui/select'
 import { Skeleton } from '@/shared/ui/skeleton'
 import { Table, TBody, TD, TH, THead, TR } from '@/shared/ui/table'
-import { useAppStore } from '@/store/app-store'
 
 const PAGE_SIZE = 50
 
 type SortKey = 'name' | 'group'
 type SortDir = 'asc' | 'desc'
-
-const PROTOCOL_OPTIONS: { value: 'all' | Target['kind'], label?: string, labelKey?: string }[] = [
-  { value: 'all', labelKey: 'targets.filters.allProtocols' },
-  { value: 'ssh', label: 'SSH' },
-  { value: 'mysql', label: 'MySQL' },
-  { value: 'postgres', label: 'PostgreSQL' },
-  { value: 'http', label: 'HTTP' },
-]
 
 function compareTargets(a: Target, b: Target, key: SortKey, dir: SortDir): number {
   let cmp = 0
@@ -165,15 +157,7 @@ export function TargetsPage() {
     void navigate({ to: '/targets/$targetId', params: { targetId: target.id } })
   }
 
-  const openTerminalTab = useAppStore(state => state.openTerminalTab)
-  const connect = (target: Target) => {
-    if (target.kind === 'rdp' || target.kind === 'vnc') {
-      void navigate({ to: '/desktop/$targetName', params: { targetName: target.name } })
-      return
-    }
-    openTerminalTab({ type: 'terminal', kind: target.kind as TerminalKind, targetId: target.id, targetName: target.name })
-    void navigate({ to: '/sessions' })
-  }
+  const connect = useConnectTarget()
 
   const requestSort = (key: SortKey) => {
     if (sortKey === key) {
@@ -233,9 +217,7 @@ export function TargetsPage() {
             className="w-[160px]"
             value={kindFilter}
             onValueChange={value => setKindFilter(value as 'all' | Target['kind'])}
-            options={PROTOCOL_OPTIONS.map(option => (option.labelKey
-              ? { value: option.value, label: t(option.labelKey) }
-              : { value: option.value, label: option.label as string }))}
+            options={[{ value: 'all', label: t('targets.filters.allProtocols') }, ...PROTOCOL_OPTIONS]}
             aria-label={t('a11y.targets.filterProtocol')}
           />
           <Select

@@ -7,7 +7,6 @@ use std::collections::HashMap;
 use utoipa::{IntoParams, ToSchema};
 use utoipa_axum::router::OpenApiRouter;
 
-use futures::{StreamExt, stream};
 use gated_common::{GatedError, TargetOptions};
 use gated_core::{ConfigProvider, Services};
 use gated_db_entities::TargetGroup::BootstrapThemeColor;
@@ -85,7 +84,19 @@ async fn api_get_all_targets(
 
     let mut targets = {
         let mut config_provider = services.config_provider.lock().await;
-        config_provider.list_targets().await?
+        match &auth.0 {
+            RequestAuthorization::Session(SessionAuthorization::Ticket { target_name, .. }) => {
+                config_provider
+                    .get_target(target_name)
+                    .await?
+                    .into_iter()
+                    .collect()
+            }
+            _ => match auth.username() {
+                Some(username) => config_provider.list_targets_for_user(username).await?,
+                None => Vec::new(),
+            },
+        }
     };
 
     if let Some(ref search) = search {
@@ -98,33 +109,6 @@ async fn api_get_all_targets(
                     .unwrap_or(false)
         })
     }
-
-    let targets = stream::iter(targets)
-        .filter(|t| {
-            let services = services.clone();
-            let auth = auth.0.clone();
-            let name = t.name.clone();
-            async move {
-                match auth {
-                    RequestAuthorization::Session(SessionAuthorization::Ticket {
-                        target_name,
-                        ..
-                    }) => target_name == name,
-                    _ => {
-                        let mut config_provider = services.config_provider.lock().await;
-                        let Some(username) = auth.username() else {
-                            return false;
-                        };
-                        matches!(
-                            config_provider.authorize_target(username, &name).await,
-                            Ok(true)
-                        )
-                    }
-                }
-            }
-        })
-        .collect::<Vec<_>>()
-        .await;
 
     let result: Vec<TargetSnapshot> = targets
         .into_iter()

@@ -14,7 +14,10 @@ use gated_common::GatedError;
 use gated_core::SharedDatabaseConnection;
 use gated_core::recordings::SessionRecordings;
 use gated_core::{SessionSnapshot, State};
-use sea_orm::{ColumnTrait, Condition, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder};
+use sea_orm::{
+    ColumnTrait, Condition, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect,
+    TransactionTrait,
+};
 use tokio::sync::{Mutex, RwLock};
 
 use super::AnySecurityScheme;
@@ -52,7 +55,7 @@ struct GetAllSessionsQuery {
     active_only: Option<bool>,
     closed_only: Option<bool>,
     logged_in_only: Option<bool>,
-    /// Protocol family: `ssh`, `mysql`, `postgres` or `http`.
+    /// Protocol family: `ssh`, `mysql`, `postgres`, `http`, `rdp` or `vnc`.
     protocol: Option<String>,
     /// Matches the username or the target snapshot.
     search: Option<String>,
@@ -73,6 +76,8 @@ fn protocol_family(family: &str) -> Option<&'static [&'static str]> {
         "mysql" => Some(&["MySQL", "WebMySQL"]),
         "postgres" => Some(&["PostgreSQL", "WebPostgreSQL"]),
         "http" => Some(&["HTTP", "Http", "Kubernetes"]),
+        "rdp" => Some(&["RDP", "WebRDP"]),
+        "vnc" => Some(&["VNC", "WebVNC"]),
         _ => None,
     }
 }
@@ -193,27 +198,36 @@ async fn api_delete_closed_sessions(
     use gated_db_entities::{LogEntry, Recording, Session};
 
     let db = gated_core::db_required(&db).await?;
-    let closed: Vec<Session::Model> = Session::Entity::find()
+    const BATCH_SIZE: usize = 500;
+    let ids = Session::Entity::find()
+        .select_only()
+        .column(Session::Column::Id)
         .filter(Session::Column::Ended.is_not_null())
+        .into_tuple::<uuid::Uuid>()
         .all(&db)
         .await?;
-    let ids: Vec<uuid::Uuid> = closed.iter().map(|s| s.id).collect();
     if ids.is_empty() {
         return Ok(DeleteClosedSessionsResponse::Ok(Json(0)));
     }
 
-    let recs = Recording::Entity::find()
-        .filter(Recording::Column::SessionId.is_in(ids.clone()))
-        .all(&db)
-        .await?;
-
-    // Audit the bulk wipe BEFORE destroying anything: this endpoint can
-    // erase all historical sessions, recordings and log rows at once, so
-    // the deletion itself must leave a durable, non-self-deletable trail.
-    let log_count = LogEntry::Entity::find()
-        .filter(LogEntry::Column::SessionId.is_in(ids.clone()))
-        .count(&db)
-        .await?;
+    // Audit the selected sessions before removing any files or rows.
+    let mut recs = Vec::new();
+    let mut log_count = 0;
+    for batch in ids.chunks(BATCH_SIZE) {
+        recs.extend(
+            Recording::Entity::find()
+                .select_only()
+                .columns([Recording::Column::SessionId, Recording::Column::Name])
+                .filter(Recording::Column::SessionId.is_in(batch.iter().copied()))
+                .into_tuple::<(uuid::Uuid, String)>()
+                .all(&db)
+                .await?,
+        );
+        log_count += LogEntry::Entity::find()
+            .filter(LogEntry::Column::SessionId.is_in(batch.iter().copied()))
+            .count(&db)
+            .await?;
+    }
     write_session_delete_audit(
         &db,
         &ids,
@@ -225,24 +239,32 @@ async fn api_delete_closed_sessions(
     .await?;
     {
         let recordings = recordings.lock().await;
-        for r in &recs {
-            let _ = recordings.remove(&r.session_id, &r.name).await;
+        for (id, name) in &recs {
+            recordings.remove(id, name).await?;
         }
     }
-    Recording::Entity::delete_many()
-        .filter(Recording::Column::SessionId.is_in(ids.clone()))
-        .exec(&db)
-        .await?;
-    LogEntry::Entity::delete_many()
-        .filter(LogEntry::Column::SessionId.is_in(ids.clone()))
-        .exec(&db)
-        .await?;
-    let res = Session::Entity::delete_many()
-        .filter(Session::Column::Ended.is_not_null())
-        .exec(&db)
-        .await?;
 
-    Ok(DeleteClosedSessionsResponse::Ok(Json(res.rows_affected)))
+    let txn = db.begin().await?;
+    let mut deleted = 0;
+    for batch in ids.chunks(BATCH_SIZE) {
+        Recording::Entity::delete_many()
+            .filter(Recording::Column::SessionId.is_in(batch.iter().copied()))
+            .exec(&txn)
+            .await?;
+        LogEntry::Entity::delete_many()
+            .filter(LogEntry::Column::SessionId.is_in(batch.iter().copied()))
+            .exec(&txn)
+            .await?;
+        deleted += Session::Entity::delete_many()
+            .filter(Session::Column::Id.is_in(batch.iter().copied()))
+            .filter(Session::Column::Ended.is_not_null())
+            .exec(&txn)
+            .await?
+            .rows_affected;
+    }
+    txn.commit().await?;
+
+    Ok(DeleteClosedSessionsResponse::Ok(Json(deleted)))
 }
 
 pub async fn api_get_sessions_changes_stream(

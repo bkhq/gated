@@ -1,10 +1,10 @@
-import type { TerminalKind } from '@/features/terminal/codec'
 import type { LiveSession, Target } from '@/shared/types/domain'
 import { getRouteApi, useNavigate } from '@tanstack/react-router'
 import * as React from 'react'
 import { useTranslation } from 'react-i18next'
 import { usePastSessions } from '@/features/sessions/hooks/use-sessions-queries'
 import { DeleteTargetDialog, TargetDetailHeader, TargetDetailTabsBody, TargetFormDrawer, useTargetDetailTabs } from '@/features/targets/components'
+import { useConnectTarget } from '@/features/targets/hooks/use-connect-target'
 import { useTarget } from '@/features/targets/hooks/use-targets-queries'
 import { EmptyState } from '@/shared/components/empty-state'
 import { Pager } from '@/shared/components/pager'
@@ -33,15 +33,7 @@ export function AdminTargetDetailPage() {
     void navigate({ to: '/admin/targets' })
   }
 
-  const handleConnect = (item: Target) => {
-    openTerminalTab({ type: 'terminal', kind: item.kind as TerminalKind, targetId: item.id, targetName: item.name })
-    void navigate({ to: '/sessions' })
-  }
-
-  const handleOpenSqlConsole = (item: Target) => {
-    openTerminalTab({ type: 'sql', kind: item.kind as TerminalKind, targetId: item.id, targetName: item.name })
-    void navigate({ to: '/sessions' })
-  }
+  const handleConnect = useConnectTarget()
 
   const handleOpenFiles = (item: Target) => {
     openTerminalTab({ type: 'files', kind: 'ssh', targetId: item.id, targetName: item.name })
@@ -72,8 +64,8 @@ export function AdminTargetDetailPage() {
         tabs={tabs.list}
         onEdit={() => setEditOpen(true)}
         onDelete={() => setDeleteOpen(true)}
-        onConnect={handleConnect}
-        onOpenSqlConsole={handleOpenSqlConsole}
+        onConnect={target.kind === 'http' ? undefined : handleConnect}
+        onOpenSqlConsole={handleConnect}
         onOpenFiles={handleOpenFiles}
       />
       <div className="px-6 pb-6 pt-4">

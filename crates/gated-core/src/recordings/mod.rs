@@ -180,22 +180,26 @@ impl SessionRecordings {
         live.get(id).map(|sender| sender.subscribe())
     }
 
-    pub async fn remove(&self, session_id: &SessionId, name: &str) -> Result<()> {
+    pub async fn remove(&self, session_id: &SessionId, name: &str) -> std::io::Result<()> {
+        use std::io::ErrorKind;
+
         let path = self.path_for(session_id, name);
-        tokio::fs::remove_file(&path).await?;
         let index = self.path_for(session_id, format!("{name}{DESKTOP_INDEX_SUFFIX}"));
-        match tokio::fs::remove_file(&index).await {
-            Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error.into()),
-            _ => {}
+        for file in [&path, &index] {
+            if let Err(error) = tokio::fs::remove_file(file).await
+                && error.kind() != ErrorKind::NotFound
+            {
+                return Err(error);
+            }
         }
         if let Some(parent) = path.parent()
-            && tokio::fs::read_dir(parent)
-                .await?
-                .next_entry()
-                .await?
-                .is_none()
+            && let Err(error) = tokio::fs::remove_dir(parent).await
+            && !matches!(
+                error.kind(),
+                ErrorKind::NotFound | ErrorKind::DirectoryNotEmpty
+            )
         {
-            tokio::fs::remove_dir(parent).await?;
+            return Err(error);
         }
         Ok(())
     }

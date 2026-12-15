@@ -3682,7 +3682,7 @@ export interface operations {
                 active_only?: boolean;
                 closed_only?: boolean;
                 logged_in_only?: boolean;
-                /** @description Protocol family: `ssh`, `mysql`, `postgres` or `http`. */
+                /** @description Protocol family: `ssh`, `mysql`, `postgres`, `http`, `rdp` or `vnc`. */
                 protocol?: string;
                 /** @description Matches the username or the target snapshot. */
                 search?: string;

@@ -1,6 +1,6 @@
 import type { ManagementSession } from '@/shared/lib/api/management-sessions'
 import type { SessionSnapshot } from '@/shared/lib/api/sessions'
-import type { LiveSession } from '@/shared/types/domain'
+import type { LiveSession, TargetKind } from '@/shared/types/domain'
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import * as React from 'react'
 import { listManagementSessions, revokeManagementSession } from '@/shared/lib/api/management-sessions'
@@ -51,7 +51,7 @@ export function useLiveSessions() {
 export interface PastSessionsQuery {
   offset: number
   limit: number
-  protocol?: 'ssh' | 'mysql' | 'postgres' | 'http'
+  protocol?: TargetKind
   search?: string
   since?: string
   targetId?: string

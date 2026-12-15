@@ -1,6 +1,6 @@
 import type { TargetWithAccounts } from '@/features/targets/hooks/use-targets-queries'
 import type { Account, AccountKind, HttpFlavor, Target, TargetKind } from '@/shared/types/domain'
-import type { InlineAuth } from '@/shared/types/drafts'
+import type { InlineAuth, TargetDraft } from '@/shared/types/drafts'
 import { Plus, ShieldCheck, Trash2, X } from 'lucide-react'
 import * as React from 'react'
 import { useTranslation } from 'react-i18next'
@@ -9,6 +9,7 @@ import { useAccounts } from '@/features/accounts/hooks/use-accounts-queries'
 import { useRoles } from '@/features/roles/hooks/use-roles-queries'
 import { useTargetGroups } from '@/features/target-groups/hooks/use-target-groups-queries'
 import { useCreateTarget, useTargetRoles, useUpdateTarget } from '@/features/targets/hooks/use-targets-queries'
+import { PROTOCOL_OPTIONS } from '@/features/targets/lib/protocols'
 import { DrawerFooter } from '@/shared/components/drawer-footer'
 import { Badge } from '@/shared/ui/badge'
 import { Button } from '@/shared/ui/button'
@@ -206,8 +207,10 @@ function TargetFormDrawerBody({ mode, target, onClose, onDeleted, onSaved }: Tar
 
   const bodyRef = React.useRef<HTMLDivElement>(null)
   const authSectionRef = React.useRef<HTMLElement>(null)
-  const [draft, setDraft] = React.useState<DraftState>(() => (mode === 'edit' && target ? draftFromTarget(target) : emptyDraft()))
-  const [primaryAccountId, setPrimaryAccountId] = React.useState<number | null>(() => primaryAccountIdFromTarget(target))
+  const [initial] = React.useState(() => mode === 'edit' && target ? draftFromTarget(target) : emptyDraft())
+  const [draft, setDraft] = React.useState(initial)
+  const [initialPrimary] = React.useState(() => primaryAccountIdFromTarget(target))
+  const [primaryAccountId, setPrimaryAccountId] = React.useState(initialPrimary)
   const [grantedRoles, setGrantedRoles] = React.useState<Set<string>>(() => new Set())
   const [showErrors, setShowErrors] = React.useState(false)
   const [deleteOpen, setDeleteOpen] = React.useState(false)
@@ -292,7 +295,20 @@ function TargetFormDrawerBody({ mode, target, onClose, onDeleted, onSaved }: Tar
     }
     try {
       if (mode === 'edit' && target) {
-        const updated = await updateMutation.mutateAsync({ id: target.id, patch: base, roleIds })
+        const changes: Partial<TargetDraft> = { ...base }
+        for (const key of ['name', 'description', 'group', 'host', 'port', 'user', 'readonly', 'flavor', 'domain', 'verifyTls', 'recordKeystrokes'] as const) {
+          if (draft[key] === initial[key])
+            delete changes[key]
+        }
+        if (draft.authSource === initial.authSource && (manual || primaryAccountId === initialPrimary))
+          delete changes.accounts
+        if (draft.authSource === initial.authSource && draft.authMethod === initial.authMethod
+          && !draft.password && !draft.privateKey && !draft.passphrase && !draft.token) {
+          delete changes.inlineAuth
+        }
+
+        const rolesChanged = loadedRoles && (loadedRoles.length !== roleIds.length || loadedRoles.some(role => !grantedRoles.has(role.id)))
+        const updated = await updateMutation.mutateAsync({ id: target.id, patch: changes, roleIds: rolesChanged ? roleIds : undefined })
         if (updated) {
           onSaved?.(updated)
         }
@@ -347,14 +363,7 @@ function TargetFormDrawerBody({ mode, target, onClose, onDeleted, onSaved }: Tar
                   value={draft.kind}
                   onValueChange={value => setKind(value as TargetKind)}
                   disabled={mode === 'edit'}
-                  options={[
-                    { value: 'ssh', label: 'SSH' },
-                    { value: 'mysql', label: 'MySQL' },
-                    { value: 'postgres', label: 'PostgreSQL' },
-                    { value: 'http', label: 'HTTP' },
-                    { value: 'rdp', label: 'RDP' },
-                    { value: 'vnc', label: 'VNC' },
-                  ]}
+                  options={PROTOCOL_OPTIONS}
                 />
               </div>
               <div>

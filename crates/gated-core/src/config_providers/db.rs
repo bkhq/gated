@@ -14,7 +14,7 @@ use gated_db_entities as entities;
 use gated_sso::SsoProviderConfig;
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, ModelTrait, PaginatorTrait,
-    QueryFilter, QueryOrder, Set,
+    QueryFilter, QueryOrder, QuerySelect, QueryTrait, Set,
 };
 use std::collections::{HashMap, HashSet};
 use tracing::*;
@@ -130,6 +130,40 @@ impl ConfigProvider for DatabaseConfigProvider {
         let targets: Result<Vec<Target>, _> = targets.into_iter().map(|t| t.try_into()).collect();
 
         Ok(targets?)
+    }
+
+    async fn list_targets_for_user(&mut self, username: &str) -> Result<Vec<Target>, GatedError> {
+        use entities::{Role, Target, TargetRoleAssignment, User, UserRoleAssignment};
+        use sea_orm::sea_query::Expr;
+
+        let db = crate::db_required(&self.db).await?;
+        let Some(user) = User::Entity::find()
+            .filter(User::Column::Username.eq(username))
+            .one(&db)
+            .await?
+        else {
+            return Ok(Vec::new());
+        };
+        let roles = user
+            .find_related(Role::Entity)
+            .filter(UserRoleAssignment::Entity::unexpired())
+            .select_only()
+            .column(Role::Column::Id)
+            .into_query();
+        let grants = TargetRoleAssignment::Entity::find()
+            .filter(Expr::col(TargetRoleAssignment::Column::RoleId).in_subquery(roles))
+            .select_only()
+            .column(TargetRoleAssignment::Column::TargetId)
+            .into_query();
+        let targets = Target::Entity::find()
+            .filter(Expr::col(Target::Column::Id).in_subquery(grants))
+            .order_by_asc(Target::Column::Name)
+            .all(&db)
+            .await?;
+        Ok(targets
+            .into_iter()
+            .map(TryInto::try_into)
+            .collect::<Result<_, _>>()?)
     }
 
     async fn get_user(&mut self, username: &str) -> Result<Option<User>, GatedError> {
@@ -940,7 +974,7 @@ mod tests {
                 name: Set(target_name.into()),
                 description: Set(String::new()),
                 kind: Set(entities::Target::TargetKind::Ssh),
-                options: Set(serde_json::json!({})),
+                options: Set(serde_json::json!({"ssh":{"host":"localhost","port":22}})),
                 rate_limit_bytes_per_second: Set(None),
                 group_id: Set(None),
             }
@@ -974,6 +1008,49 @@ mod tests {
         .insert(conn)
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn target_list_matches_individual_grants_without_duplicates() {
+        let db = setup().await;
+        grant_target(&db, "expired", "past", false).await;
+        let conn = crate::db_required(&db).await.expect("db");
+        entities::UserRoleAssignment::Entity::update_many()
+            .col_expr(
+                entities::UserRoleAssignment::Column::ExpiresAt,
+                sea_orm::sea_query::Expr::value(Utc::now() - chrono::Duration::hours(1)),
+            )
+            .exec(&conn)
+            .await
+            .expect("expire grant");
+        grant_target(&db, "web", "ops", true).await;
+        grant_target(&db, "web", "viewers", false).await;
+        grant_target(&db, "db", "reporting", false).await;
+
+        let mut provider = DatabaseConfigProvider::new(&db).await;
+        let mut expected = Vec::new();
+        for target in provider.list_targets().await.expect("targets") {
+            if provider
+                .authorize_target("alice", &target.name)
+                .await
+                .expect("grant")
+            {
+                expected.push(target.id);
+            }
+        }
+        assert_eq!(expected.len(), 2);
+        let visible = provider
+            .list_targets_for_user("alice")
+            .await
+            .expect("granted");
+        assert_eq!(visible.iter().map(|t| t.id).collect::<Vec<_>>(), expected);
+        assert!(
+            provider
+                .list_targets_for_user("missing")
+                .await
+                .expect("missing user")
+                .is_empty()
+        );
     }
 
     #[tokio::test]

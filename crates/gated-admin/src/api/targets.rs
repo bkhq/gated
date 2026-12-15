@@ -16,9 +16,10 @@ use gated_db_entities::{
 use sea_orm::sea_query::Expr;
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, ConnectionTrait, EntityTrait, ModelTrait, QueryFilter,
-    QueryOrder, Set, TransactionTrait,
+    QueryOrder, QuerySelect, Set, TransactionTrait,
 };
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use utoipa::{IntoParams, ToSchema};
 use utoipa_axum::router::OpenApiRouter;
 use uuid::Uuid;
@@ -105,9 +106,12 @@ async fn api_get_all_targets(
         .await
         .map_err(GatedError::from)?;
 
+    let ids: Vec<_> = rows.iter().map(|(target, _)| target.id).collect();
+    let mut accounts = target_accounts(&db, &ids).await?;
     let mut targets = Vec::with_capacity(rows.len());
     for (target, roles) in rows {
-        let mut dto = target_config_with_accounts(&db, target).await?;
+        let bindings = accounts.remove(&target.id).unwrap_or_default();
+        let mut dto = target_config(target, bindings)?;
         dto.allow_roles = roles.into_iter().map(|r| r.id.to_string()).collect();
         targets.push(dto.into());
     }
@@ -272,7 +276,12 @@ async fn api_update_target(
 ) -> Result<UpdateTargetResponse, GatedError> {
     let db = services.db_required().await?;
 
-    let Some(target) = Target::Entity::find_by_id(id.0).one(&db).await? else {
+    let txn = db.begin().await?;
+    let Some(target) = Target::Entity::find_by_id(id.0)
+        .lock_exclusive()
+        .one(&txn)
+        .await?
+    else {
         return Ok(UpdateTargetResponse::NotFound);
     };
 
@@ -292,7 +301,7 @@ async fn api_update_target(
     let name_taken = Target::Entity::find()
         .filter(Target::Column::Name.eq(name.clone()))
         .filter(Target::Column::Id.ne(id.0))
-        .one(&db)
+        .one(&txn)
         .await?
         .is_some();
     if name_taken {
@@ -315,17 +324,18 @@ async fn api_update_target(
             "accounts cannot be mixed with inline credentials".into(),
         )));
     }
+    let stored = serde_json::from_value::<TargetOptions>(target.options.clone()).ok();
     if accounts_mode {
         clear_inline_credentials(&mut options);
-    } else if let Ok(stored) = serde_json::from_value::<TargetOptions>(target.options.clone()) {
-        keep_stored_secrets(&mut options, &stored);
+    } else if let Some(stored) = &stored {
+        keep_stored_secrets(&mut options, stored);
     }
     if !accounts_mode && missing_ssh_private_key(&options) {
         // Omitting `accounts` keeps the existing bindings.
         let keeps_bindings = body.accounts.is_none()
             && TargetAccount::Entity::find()
                 .filter(TargetAccount::Column::TargetId.eq(target.id))
-                .one(&db)
+                .one(&txn)
                 .await?
                 .is_some();
         if !keeps_bindings {
@@ -335,12 +345,19 @@ async fn api_update_target(
         }
     }
     if let Some(accounts) = bound_accounts
-        && let Err(error) = validate_target_accounts(&db, &options, accounts).await
+        && let Err(error) = validate_target_accounts(&txn, &options, accounts).await
     {
         return Ok(UpdateTargetResponse::UnprocessableEntity(Json(error)));
     }
 
-    let txn = db.begin().await?;
+    let old_address = stored
+        .as_ref()
+        .and_then(gated_core::target_status::target_address);
+    if old_address != gated_core::target_status::target_address(&options) {
+        TargetStatus::Entity::delete_by_id(target.id)
+            .exec(&txn)
+            .await?;
+    }
     let old_name = target.name.clone();
     let mut model: Target::ActiveModel = target.into();
     model.name = Set(name);
@@ -429,17 +446,18 @@ async fn api_delete_target(
         }
     }
 
-    TargetStatus::Entity::delete_by_id(target.id)
-        .exec(&db)
-        .await?;
-
+    let txn = db.begin().await?;
     Ticket::Entity::delete_many()
         .filter(Ticket::Column::Target.eq(&target.name))
-        .exec(&db)
+        .exec(&txn)
         .await?;
 
     let target_id = target.id;
-    target.delete(&db).await?;
+    target.delete(&txn).await?;
+    TargetStatus::Entity::delete_by_id(target_id)
+        .exec(&txn)
+        .await?;
+    txn.commit().await?;
     drop(db);
     services.db_pool_registry.invalidate(target_id).await;
     services.notify_authorization_changed();
@@ -511,29 +529,56 @@ async fn target_config_with_accounts<C>(
 where
     C: ConnectionTrait,
 {
-    let target_id = target.id;
-    let mut dto: TargetConfig = target.try_into().map_err(GatedError::from)?;
-    let rows = TargetAccount::Entity::find()
-        .filter(TargetAccount::Column::TargetId.eq(target_id))
-        .find_with_related(Account::Entity)
-        .all(db)
-        .await?;
+    let accounts = target_accounts(db, &[target.id])
+        .await?
+        .remove(&target.id)
+        .unwrap_or_default();
+    target_config(target, accounts)
+}
 
-    let mut accounts = Vec::new();
-    for (binding, account_rows) in rows {
-        let Some(account) = account_rows.into_iter().next() else {
-            continue;
-        };
-        let Some(role) = parse_target_account_role(&binding.role) else {
-            continue;
-        };
-        accounts.push(TargetAccountMetadata {
-            account_id: account.id,
-            account_name: account.name,
-            kind: account.kind,
-            role,
-        });
+async fn target_accounts(
+    db: &impl ConnectionTrait,
+    ids: &[Uuid],
+) -> Result<HashMap<Uuid, Vec<TargetAccountMetadata>>, GatedError> {
+    let mut accounts = HashMap::<Uuid, Vec<TargetAccountMetadata>>::new();
+    for batch in ids.chunks(500) {
+        let rows = TargetAccount::Entity::find()
+            .inner_join(Account::Entity)
+            .filter(TargetAccount::Column::TargetId.is_in(batch.iter().copied()))
+            .select_only()
+            .columns([
+                TargetAccount::Column::TargetId,
+                TargetAccount::Column::AccountId,
+                TargetAccount::Column::Role,
+            ])
+            .columns([Account::Column::Name, Account::Column::Kind])
+            .order_by_asc(TargetAccount::Column::AccountId)
+            .order_by_asc(TargetAccount::Column::Role)
+            .into_tuple::<(Uuid, i32, String, String, String)>()
+            .all(db)
+            .await?;
+        for (target_id, account_id, role, account_name, kind) in rows {
+            if let Some(role) = parse_target_account_role(&role) {
+                accounts
+                    .entry(target_id)
+                    .or_default()
+                    .push(TargetAccountMetadata {
+                        account_id,
+                        account_name,
+                        kind,
+                        role,
+                    });
+            }
+        }
     }
+    Ok(accounts)
+}
+
+fn target_config(
+    target: Target::Model,
+    accounts: Vec<TargetAccountMetadata>,
+) -> Result<TargetConfig, GatedError> {
+    let mut dto: TargetConfig = target.try_into().map_err(GatedError::from)?;
     if accounts.is_empty() {
         redact_inline_secrets(&mut dto.options);
     } else {

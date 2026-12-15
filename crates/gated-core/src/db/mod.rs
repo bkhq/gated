@@ -11,7 +11,7 @@ use gated_db_migrations::migrate_database;
 use sea_orm::sea_query::Expr;
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, ConnectOptions, ConnectionTrait, Database, DatabaseConnection,
-    EntityTrait, ModelTrait, QueryFilter, Set, TransactionTrait,
+    EntityTrait, ModelTrait, QueryFilter, QuerySelect, QueryTrait, Set, TransactionTrait,
 };
 use tracing::*;
 use uuid::Uuid;
@@ -203,9 +203,17 @@ pub async fn cleanup_db(
         .exec(db)
         .await?;
 
+    let expired_sessions = Session::Entity::find()
+        .select_only()
+        .column(Session::Column::Id)
+        .filter(Session::Column::Ended.lt(cutoff))
+        .into_query();
     let recordings_to_delete = Recording::Entity::find()
-        .filter(Expr::col(Session::Column::Ended).is_not_null())
-        .filter(Expr::col(Session::Column::Ended).lt(cutoff))
+        .filter(
+            Recording::Column::Ended
+                .lt(cutoff)
+                .or(Expr::col(Recording::Column::SessionId).in_subquery(expired_sessions)),
+        )
         .all(db)
         .await?;
 
@@ -215,13 +223,19 @@ pub async fn cleanup_db(
             .await
         {
             error!(session=%recording.session_id, name=%recording.name, %error, "Failed to remove recording");
+            continue;
         }
         recording.delete(db).await?;
     }
 
+    // A cascading delete must not erase the only path to a failed recording.
+    let remaining = Recording::Entity::find()
+        .select_only()
+        .column(Recording::Column::SessionId)
+        .into_query();
     Session::Entity::delete_many()
-        .filter(Expr::col(Session::Column::Ended).is_not_null())
-        .filter(Expr::col(Session::Column::Ended).lt(cutoff))
+        .filter(Session::Column::Ended.lt(cutoff))
+        .filter(Expr::col(Session::Column::Id).not_in_subquery(remaining))
         .exec(db)
         .await?;
 

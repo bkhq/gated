@@ -1,10 +1,10 @@
-import type { TerminalKind } from '@/features/terminal/codec'
 import type { LiveSession, Target } from '@/shared/types/domain'
 import { getRouteApi, useNavigate } from '@tanstack/react-router'
 import * as React from 'react'
 import { useTranslation } from 'react-i18next'
 import { useMySessionsForTarget } from '@/features/sessions/hooks/use-sessions-queries'
 import { TargetDetailHeader, TargetDetailTabsBody, useTargetDetailTabs } from '@/features/targets/components'
+import { useConnectTarget } from '@/features/targets/hooks/use-connect-target'
 import { useMyTarget } from '@/features/targets/hooks/use-targets-queries'
 import { buildConnectCommand } from '@/features/targets/lib/connect-command'
 import { EmptyState } from '@/shared/components/empty-state'
@@ -43,20 +43,7 @@ export function TargetDetailPage() {
   const info = useInfo().data
   const openTerminalTab = useAppStore(state => state.openTerminalTab)
 
-  // ssh opens a terminal, mysql/postgres the SQL console (api.md §1.8).
-  // HTTP targets are reached through the HTTP proxy listener, so the Connect
-  // button is hidden for them (handleConnect stays undefined).
-  const isTerminalKind = target && (target.kind === 'ssh' || target.kind === 'mysql' || target.kind === 'postgres')
-  const handleConnect = React.useMemo(() => {
-    if (target && (target.kind === 'rdp' || target.kind === 'vnc'))
-      return () => void navigate({ to: '/desktop/$targetName', params: { targetName: target.name } })
-    if (!target || !isTerminalKind)
-      return undefined
-    return () => {
-      openTerminalTab({ type: 'terminal', kind: target.kind as TerminalKind, targetId: target.id, targetName: target.name })
-      void navigate({ to: '/sessions' })
-    }
-  }, [target, isTerminalKind, openTerminalTab, navigate])
+  const handleConnect = useConnectTarget()
 
   const handleCopyConnect = React.useCallback(() => {
     if (!target)
@@ -84,11 +71,6 @@ export function TargetDetailPage() {
     if (lastClosedSession)
       openSession(lastClosedSession)
   }, [lastClosedSession, openSession])
-
-  const handleOpenSqlConsole = React.useCallback((item: Target) => {
-    openTerminalTab({ type: 'sql', kind: item.kind as TerminalKind, targetId: item.id, targetName: item.name })
-    void navigate({ to: '/sessions' })
-  }, [openTerminalTab, navigate])
 
   const handleOpenFiles = React.useCallback((item: Target) => {
     openTerminalTab({ type: 'files', kind: 'ssh', targetId: item.id, targetName: item.name })
@@ -142,9 +124,9 @@ export function TargetDetailPage() {
         onRefresh={handleRefresh}
         onToggleFavorite={setFavorite}
         onReplayLast={isAdmin ? handleReplayLast : undefined}
-        onConnect={handleConnect}
+        onConnect={target.kind === 'http' ? undefined : handleConnect}
         onCopyConnect={handleCopyConnect}
-        onOpenSqlConsole={handleOpenSqlConsole}
+        onOpenSqlConsole={handleConnect}
         onOpenFiles={handleOpenFiles}
       />
       <div className="px-6 pb-6 pt-4">

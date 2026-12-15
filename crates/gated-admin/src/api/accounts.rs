@@ -12,6 +12,7 @@ use gated_core::{Services, SharedDatabaseConnection};
 use russh::keys::ssh_key::LineEnding;
 use russh::keys::{Algorithm, HashAlg, PrivateKey, decode_secret_key};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::sync::LazyLock;
 use std::time::Instant;
 use utoipa::{IntoParams, ToSchema};
@@ -245,10 +246,41 @@ async fn api_get_all_accounts(
         );
     }
 
-    let accounts = query.offset(offset).limit(page_size).all(&db).await?;
+    // Populate the model without transferring credential data for a list.
+    let accounts = query
+        .offset(offset)
+        .limit(page_size)
+        .select_only()
+        .columns([
+            Account::Column::Id,
+            Account::Column::Kind,
+            Account::Column::Name,
+            Account::Column::Description,
+            Account::Column::Tags,
+            Account::Column::CreatedBy,
+            Account::Column::CreatedAt,
+            Account::Column::UpdatedAt,
+            Account::Column::LastUsedAt,
+            Account::Column::RotationDueAt,
+        ])
+        .expr_as(sea_orm::sea_query::Expr::val(""), "credentials")
+        .all(&db)
+        .await?;
+    let counts: HashMap<_, _> = TargetAccount::Entity::find()
+        .select_only()
+        .column(TargetAccount::Column::AccountId)
+        .column_as(TargetAccount::Column::AccountId.count(), "refs")
+        .filter(TargetAccount::Column::AccountId.is_in(accounts.iter().map(|a| a.id)))
+        .group_by(TargetAccount::Column::AccountId)
+        .into_tuple::<(i32, i64)>()
+        .all(&db)
+        .await?
+        .into_iter()
+        .collect();
     let mut summaries = Vec::with_capacity(accounts.len());
     for account in accounts {
-        summaries.push(account_summary(&db, account).await?);
+        let count = counts.get(&account.id).copied().unwrap_or_default();
+        summaries.push(summary_with_count(account, count as u64)?);
     }
 
     Ok(ListAccountsResponse::Ok(Json(summaries)))
@@ -703,6 +735,13 @@ async fn account_summary(
         .count(db)
         .await?;
 
+    summary_with_count(account, reference_count)
+}
+
+fn summary_with_count(
+    account: Account::Model,
+    reference_count: u64,
+) -> Result<AccountSummary, GatedError> {
     Ok(AccountSummary {
         id: account.id,
         kind: account.kind,

@@ -393,6 +393,14 @@ describe("API Accounts - CRUD + reveal + references", () => {
     const got = await adminReq(url, "GET", `/accounts/${accountId}`);
     expect(got.body.reference_count).toBe(1);
 
+    const summaries = await adminReq(url, "GET", `/accounts?q=${account.body.name}`);
+    expect(summaries.body).toMatchObject([{ id: accountId, reference_count: 1 }]);
+    expect(summaries.body[0]).not.toHaveProperty("credentials");
+    const targets = await adminReq(url, "GET", `/targets?search=${targetName}`);
+    expect(targets.body).toMatchObject([{ id: targetId, accounts: [
+      { account_id: accountId, role: "primary", account_name: account.body.name },
+    ] }]);
+
     // Deletion is blocked with a 409 that surfaces the references.
     const blocked = await adminReq(url, "DELETE", `/accounts/${accountId}`);
     expect(blocked.status).toBe(409);
