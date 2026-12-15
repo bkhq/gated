@@ -1160,11 +1160,8 @@ impl ServerSession {
                 open_fut,
                 FORWARDED_CHANNEL_OPEN_TIMEOUT,
                 |result| {
-                    let _ = forwarded_open_tx.send(Event::ForwardedChannelOpened {
-                        id,
-                        kind,
-                        result,
-                    });
+                    let _ =
+                        forwarded_open_tx.send(Event::ForwardedChannelOpened { id, kind, result });
                 },
                 |late_ch| async move {
                     let _ = handle.close(late_ch.0).await;
@@ -1215,10 +1212,7 @@ impl ServerSession {
                     )
                     .await;
                 if let Some(recorder) = recorder {
-                    #[allow(
-                        clippy::unwrap_used,
-                        reason = "static Ipv4Addr literal is known-valid"
-                    )]
+                    #[allow(clippy::unwrap_used, reason = "static Ipv4Addr literal is known-valid")]
                     let mut recorder = recorder.connection(TrafficConnectionParams::Tcp {
                         dst_addr: Ipv4Addr::from_str("2.2.2.2").unwrap(),
                         dst_port: params.connected_port as u16,
@@ -3024,9 +3018,7 @@ mod tests {
     use tokio::sync::{Notify, oneshot};
     use uuid::Uuid;
 
-    use super::{
-        Event, await_forwarded_open_with_timeout, next_session_event, sanitize_username,
-    };
+    use super::{Event, await_forwarded_open_with_timeout, next_session_event, sanitize_username};
     use crate::RCEvent;
     use crate::server::russh_handler::ServerHandlerEvent;
 
