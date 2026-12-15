@@ -1,3 +1,4 @@
+pub mod duration;
 pub mod fs;
 pub mod hash;
 pub mod ip_ranges;

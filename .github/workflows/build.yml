@@ -63,12 +63,12 @@ jobs:
         uses: actions/cache@668228422ae6a00e4ad889ee87cd7109ec5666a7
         with:
           path: ~/.cargo/bin
-          key: ${{ runner.os }}-${{ runner.arch }}-cargo-tools-just-cargo-deny-0.18.9-cargo-cyclonedx-0.5
+          key: ${{ runner.os }}-${{ runner.arch }}-cargo-tools-just-cargo-deny-0.20.2-cargo-cyclonedx-0.5
 
       - name: Install tools
         run: |
           command -v just || cargo install --locked just
-          command -v cargo-deny || cargo install --locked cargo-deny@0.18.9
+          command -v cargo-deny || cargo install --locked cargo-deny@0.20.2
           command -v cargo-cyclonedx || cargo install --locked cargo-cyclonedx@^0.5
           rm -rf ~/.cargo/registry
 

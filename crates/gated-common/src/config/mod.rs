@@ -289,7 +289,10 @@ pub struct SshConfig {
     #[serde(default)]
     pub host_key_verification: SshHostKeyVerificationMode,
 
-    #[serde(default = "_default_ssh_inactivity_timeout", with = "humantime_serde")]
+    #[serde(
+        default = "_default_ssh_inactivity_timeout",
+        with = "crate::helpers::duration::serde"
+    )]
     #[schemars(with = "String")]
     pub inactivity_timeout: Duration,
 
@@ -342,11 +345,17 @@ pub struct AdminConfig {
     #[serde(default = "_default_true")]
     pub tls: bool,
 
-    #[serde(default = "_default_session_max_age", with = "humantime_serde")]
+    #[serde(
+        default = "_default_session_max_age",
+        with = "crate::helpers::duration::serde"
+    )]
     #[schemars(with = "String")]
     pub session_max_age: Duration,
 
-    #[serde(default = "_default_cookie_max_age", with = "humantime_serde")]
+    #[serde(
+        default = "_default_cookie_max_age",
+        with = "crate::helpers::duration::serde"
+    )]
     #[schemars(with = "String")]
     pub cookie_max_age: Duration,
 
@@ -468,7 +477,10 @@ pub struct HttpConfig {
     #[serde(default)]
     pub external_port: Option<u16>,
 
-    #[serde(default = "_default_session_max_age", with = "humantime_serde")]
+    #[serde(
+        default = "_default_session_max_age",
+        with = "crate::helpers::duration::serde"
+    )]
     #[schemars(with = "String")]
     pub session_max_age: Duration,
 
@@ -564,11 +576,17 @@ impl Default for RecordingsConfig {
 
 #[derive(Debug, Deserialize, Serialize, Clone, JsonSchema)]
 pub struct LogConfig {
-    #[serde(default = "_default_retention", with = "humantime_serde")]
+    #[serde(
+        default = "_default_retention",
+        with = "crate::helpers::duration::serde"
+    )]
     #[schemars(with = "String")]
     pub retention: Duration,
 
-    #[serde(default = "_default_retention", with = "humantime_serde")]
+    #[serde(
+        default = "_default_retention",
+        with = "crate::helpers::duration::serde"
+    )]
     #[schemars(with = "String")]
     pub management_retention: Duration,
 

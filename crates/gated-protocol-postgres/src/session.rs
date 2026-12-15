@@ -634,7 +634,7 @@ impl<S: AsyncRead + AsyncWrite + Send + Unpin> PostgresSession<S> {
                 if trimmed.is_empty() {
                     None
                 } else {
-                    humantime::parse_duration(trimmed)
+                    gated_common::helpers::duration::parse_duration(trimmed)
                         .map_err(|e| {
                             warn!(
                                 timeout_string = %trimmed,
@@ -673,8 +673,8 @@ impl<S: AsyncRead + AsyncWrite + Send + Unpin> PostgresSession<S> {
                     "57P01".into(),
                     format!(
                         "Session idle for {} exceeded configured timeout of {}. Please reconnect.",
-                        humantime::format_duration(elapsed),
-                        humantime::format_duration(idle_timeout)
+                        gated_common::helpers::duration::format_duration(elapsed),
+                        gated_common::helpers::duration::format_duration(idle_timeout)
                     ),
                 )
                 .await?;

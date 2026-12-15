@@ -29,7 +29,6 @@ rsasl = { version = "2.1.0", default-features = false, features = [
     "provider",
 ] }
 futures.workspace = true
-humantime = { version = "2.1", default-features = false }
 socket2 = { version = "0.5", features = ["all"] }
 
 [lints]

@@ -134,7 +134,7 @@ jobs:
         uses: actions/cache@668228422ae6a00e4ad889ee87cd7109ec5666a7
         with:
           path: ~/.cargo/bin
-          key: ${{ runner.os }}-${{ runner.arch }}-cargo-tools-quality-v2
+          key: ${{ runner.os }}-${{ runner.arch }}-cargo-tools-quality-v3
 
       - name: Install build deps
         run: |
@@ -147,8 +147,8 @@ jobs:
           command -v typos || cargo install --locked typos-cli
           # cargo-machete is stable-only (no nightly requirement) and ~10x
           # faster than cargo-udeps. deny.toml already ships in the repo.
-          command -v cargo-machete || cargo install --locked cargo-machete
-          command -v cargo-deny || cargo install --locked cargo-deny
+          command -v cargo-machete || cargo install --locked cargo-machete@0.9.2
+          command -v cargo-deny || cargo install --locked cargo-deny@0.20.2
 
       - name: Create dist directory
         run: mkdir -p web/dist
